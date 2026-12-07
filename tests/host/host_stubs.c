@@ -43,6 +43,11 @@ void unit_set_touchpad(int contact, unsigned x, unsigned y)
   unit_touchpad_report.pressed = 0;
 }
 
+void unit_set_touchpad_pressed(int pressed)
+{
+  unit_touchpad_report.pressed = pressed ? 1 : 0;
+}
+
 /* The calculator's registers: only the backlight is used here
  * (nspire_brightness.c); the tests look at what was written. */
 uint32_t unit_backlight = 120;

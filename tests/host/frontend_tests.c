@@ -48,6 +48,9 @@ extern char unit_osd_message[64];
 extern unsigned unit_touchpad_scan_calls;
 extern unsigned unit_touchpad_info_calls;
 extern unsigned unit_touchpad_availability_checks;
+extern void unit_set_key(unsigned key, int down);
+extern void unit_set_touchpad(int contact, unsigned x, unsigned y);
+extern void unit_set_touchpad_pressed(int pressed);
 
 #define PORTRAIT (240 * 320)
 #define SENTINEL 0xBEEF
@@ -221,8 +224,6 @@ static void test_turn_rects(void)
   }
 }
 
-extern void unit_set_key(unsigned key, int down);
-extern void unit_set_touchpad(int contact, unsigned x, unsigned y);
 u32 nspire_input_frame(void);
 void nspire_input_release_all(void);
 
@@ -449,6 +450,220 @@ static void test_glide_input_pipeline(void)
   nspire_touchpad_glide_invert_x = 0;
   nspire_touchpad_glide_invert_y = 0;
   memset(nspire_touchpad_glide_masks, 0, sizeof(nspire_touchpad_glide_masks));
+  keys_set_defaults(key_bindings);
+}
+
+static void test_click_dpad_and_stick_inputs(void)
+{
+  u32 p1;
+
+  serial_mode = SERIAL_MODE_DISABLED;
+  nspire_touchpad_swipe = 1;
+  nspire_touchpad_glide_enabled = 1;
+  nspire_touchpad_glide_smoothing = 0;
+  nspire_touchpad_glide_aspect_mode = GLIDE_ASPECT_4_3;
+  nspire_touchpad_glide_deadzone = 5;
+  nspire_touchpad_glide_invert_x = nspire_touchpad_glide_invert_y = 0;
+  nspire_touchpad_click_dpad = 1;
+  nspire_touchpad_stick_enabled = 0;
+  nspire_input_separation_mode = INPUT_SEPARATION_OFF;
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_UP] = BUTTON_L | BUTTON_A;
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_DOWN] = BUTTON_R | BUTTON_B;
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_LEFT] = BUTTON_A | BUTTON_B;
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_RIGHT] = BUTTON_UP | BUTTON_DOWN;
+  memset(nspire_touchpad_glide_masks, 0, sizeof(nspire_touchpad_glide_masks));
+  nspire_touchpad_glide_masks[GLIDE_DIR_RIGHT] = BUTTON_SELECT;
+  keys_set_defaults(key_bindings);
+  unit_set_key(KEY_SHIFT, 0);
+  unit_set_touchpad(0, 160, 120);
+  nspire_input_release_all();
+
+  /* Pressing the center establishes contact without producing a direction. */
+  unit_set_touchpad(1, 160, 120);
+  nspire_input_frame();
+  p1 = read_ioreg(REG_P1);
+  CHECK((p1 & 0x3FFu) == 0x3FFu, "click-D-pad center stays neutral");
+
+  /* A physical click maps the absolute point to the custom Up chord. The
+   * physical Start key remains active, while swipe and glide are suppressed. */
+  unit_set_touchpad(1, 160, 200);
+  unit_set_touchpad_pressed(1);
+  unit_set_key(KEY_SHIFT, 1);
+  nspire_input_frame();
+  p1 = read_ioreg(REG_P1);
+  CHECK(!(p1 & (BUTTON_L | BUTTON_A | BUTTON_START)) &&
+        (p1 & (BUTTON_UP | BUTTON_SELECT)) == (BUTTON_UP | BUTTON_SELECT),
+        "click Up chord combines with a physical key without swipe/glide leakage");
+
+  /* Equal 4:3-weighted travel on both axes triggers both custom maps. */
+  unit_set_touchpad(1, 220, 180);
+  unit_set_touchpad_pressed(1);
+  nspire_input_frame();
+  p1 = read_ioreg(REG_P1);
+  CHECK(!(p1 & (BUTTON_L | BUTTON_A | BUTTON_UP | BUTTON_DOWN | BUTTON_START)),
+        "a diagonal click combines horizontal and vertical multi-button maps");
+
+  /* Releasing the physical click reanchors, then subsequent finger movement
+   * restores the normal swipe/glide path without replaying the held click. */
+  unit_set_touchpad(1, 220, 180);
+  unit_set_key(KEY_SHIFT, 0);
+  nspire_input_frame();
+  unit_set_touchpad(1, 300, 180);
+  nspire_input_frame();
+  p1 = read_ioreg(REG_P1);
+  CHECK(!(p1 & (BUTTON_RIGHT | BUTTON_SELECT)),
+        "swipe and relative glide resume after click release");
+
+  /* Separate All schedules a click-D-pad chord independently from a physical
+   * key, so its modifier buttons cannot hide the key's own input. */
+  nspire_touchpad_swipe = 1;
+  nspire_touchpad_glide_enabled = 0;
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_UP] = BUTTON_L | BUTTON_A;
+  nspire_input_separation_mode = INPUT_SEPARATION_ALL;
+  nspire_input_slice_frames = 1;
+  nspire_input_release_all();
+  unit_set_touchpad(0, 160, 120);
+  unit_set_touchpad_pressed(0);
+  unit_set_key(KEY_SHIFT, 0);
+  nspire_input_frame();
+  unit_set_touchpad(1, 160, 200);
+  unit_set_touchpad_pressed(1);
+  unit_set_key(KEY_SHIFT, 1);
+  nspire_input_frame();
+  p1 = read_ioreg(REG_P1);
+  CHECK((p1 & 0x3FFu) == (0x3FFu ^ BUTTON_START),
+        "Separate All first presents the physical key layer");
+  nspire_input_frame();
+  p1 = read_ioreg(REG_P1);
+  CHECK((p1 & 0x3FFu) == (0x3FFu ^ (BUTTON_L | BUTTON_A)),
+        "Separate All then presents the click-D-pad chord layer");
+
+  unit_set_touchpad(0, 300, 180);
+  unit_set_key(KEY_SHIFT, 0);
+  nspire_input_separation_mode = INPUT_SEPARATION_OFF;
+  nspire_input_slice_frames = 2;
+  nspire_input_frame();
+  nspire_input_release_all();
+  nspire_touchpad_click_dpad = 0;
+  nspire_touchpad_glide_enabled = 0;
+  nspire_touchpad_swipe = 0;
+  nspire_touchpad_glide_masks[GLIDE_DIR_RIGHT] = BUTTON_A | BUTTON_R;
+  nspire_touchpad_glide_masks[GLIDE_DIR_UP] = BUTTON_B | BUTTON_L;
+  nspire_touchpad_stick_enabled = 1;
+  unit_set_touchpad(1, 160, 120);
+  nspire_input_frame();
+  p1 = read_ioreg(REG_P1);
+  CHECK((p1 & 0x3FFu) == 0x3FFu, "stick center has no mapped buttons");
+
+  unit_set_touchpad(1, 320, 120);
+  nspire_input_frame();
+  p1 = read_ioreg(REG_P1);
+  CHECK(!(p1 & (BUTTON_A | BUTTON_R)), "stick edge holds its configured chord");
+  CHECK(nspire_touchpad_stick_visual_x > 0 && !nspire_touchpad_stick_visual_y,
+        "stick monitor reports a horizontal vector");
+
+  unit_set_touchpad(1, 240, 200);
+  nspire_input_frame();
+  p1 = read_ioreg(REG_P1);
+  CHECK(!(p1 & (BUTTON_A | BUTTON_R | BUTTON_B | BUTTON_L)),
+        "stick diagonal combines weighted horizontal and vertical chords");
+  CHECK(nspire_touchpad_stick_visual_x > 0 && nspire_touchpad_stick_visual_y > 0,
+        "stick monitor reports the diagonal vector");
+
+  unit_set_touchpad(0, 240, 200);
+  nspire_input_frame();
+  p1 = read_ioreg(REG_P1);
+  CHECK((p1 & 0x3FFu) == 0x3FFu &&
+        !nspire_touchpad_stick_visual_x && !nspire_touchpad_stick_visual_y,
+        "lifting the finger recenters and releases the stick");
+
+  nspire_input_release_all();
+  unit_set_touchpad(0, 160, 120);
+  nspire_touchpad_stick_enabled = 0;
+  nspire_touchpad_glide_deadzone = 8;
+  memset(nspire_touchpad_glide_masks, 0, sizeof(nspire_touchpad_glide_masks));
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_UP] = BUTTON_UP;
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_DOWN] = BUTTON_DOWN;
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_LEFT] = BUTTON_LEFT;
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_RIGHT] = BUTTON_RIGHT;
+  keys_set_defaults(key_bindings);
+}
+
+static void test_glide_stick_sensitivity(void)
+{
+  u32 p1;
+  unsigned i;
+
+  serial_mode = SERIAL_MODE_DISABLED;
+  nspire_touchpad_swipe = 0;
+  nspire_touchpad_click_dpad = 0;
+  nspire_touchpad_glide_enabled = 1;
+  nspire_touchpad_stick_enabled = 0;
+  nspire_touchpad_glide_aspect_mode = GLIDE_ASPECT_4_3;
+  nspire_touchpad_glide_deadzone = 8;
+  nspire_touchpad_glide_smoothing = 0;
+  nspire_touchpad_glide_invert_x = nspire_touchpad_glide_invert_y = 0;
+  nspire_input_separation_mode = INPUT_SEPARATION_OFF;
+  memset(nspire_touchpad_glide_masks, 0, sizeof(nspire_touchpad_glide_masks));
+  nspire_touchpad_glide_masks[GLIDE_DIR_RIGHT] = BUTTON_A;
+  keys_set_defaults(key_bindings);
+  unit_set_key(KEY_8, 0);
+  unit_set_touchpad_pressed(0);
+  unit_set_touchpad(0, 160, 120);
+  nspire_input_release_all();
+  nspire_input_frame();
+
+  /* Seven pixels is below the 8% deadzone at 50%, but crosses it at 300%. */
+  nspire_touchpad_glide_sensitivity = 0;
+  unit_set_touchpad(1, 160, 120);
+  nspire_input_frame();
+  unit_set_touchpad(1, 167, 120);
+  nspire_input_frame();
+  p1 = read_ioreg(REG_P1);
+  CHECK(p1 & BUTTON_A, "50% glide sensitivity rejects the small movement");
+
+  unit_set_touchpad(0, 167, 120);
+  nspire_input_frame();
+  nspire_input_release_all();
+  nspire_touchpad_glide_sensitivity = 10;
+  unit_set_touchpad(1, 160, 120);
+  nspire_input_frame();
+  unit_set_touchpad(1, 167, 120);
+  nspire_input_frame();
+  p1 = read_ioreg(REG_P1);
+  CHECK(!(p1 & BUTTON_A), "300% glide sensitivity detects the same movement");
+
+  /* Stick sensitivity scales its positional deflection before the circular
+   * gate, so low values remain neutral while high values reach the map. */
+  unit_set_touchpad(0, 170, 120);
+  nspire_input_frame();
+  nspire_input_release_all();
+  nspire_touchpad_glide_enabled = 0;
+  nspire_touchpad_stick_enabled = 1;
+  nspire_touchpad_glide_masks[GLIDE_DIR_RIGHT] = BUTTON_B;
+  nspire_touchpad_stick_sensitivity = 0;
+  unit_set_touchpad(1, 170, 120);
+  nspire_input_frame();
+  p1 = read_ioreg(REG_P1);
+  CHECK(p1 & BUTTON_B, "50% stick sensitivity keeps a small offset neutral");
+
+  nspire_input_release_all();
+  nspire_touchpad_stick_sensitivity = 10;
+  for (i = 0; i < 4; i++)
+    nspire_input_frame();
+  p1 = read_ioreg(REG_P1);
+  CHECK(!(p1 & BUTTON_B), "300% stick sensitivity raises the same offset above neutral");
+
+  unit_set_touchpad(0, 170, 120);
+  nspire_input_frame();
+  nspire_input_release_all();
+  nspire_touchpad_glide_enabled = 0;
+  nspire_touchpad_stick_enabled = 0;
+  nspire_touchpad_glide_sensitivity = 2;
+  nspire_touchpad_stick_sensitivity = 2;
+  nspire_touchpad_glide_deadzone = 8;
+  memset(nspire_touchpad_glide_masks, 0, sizeof(nspire_touchpad_glide_masks));
+  unit_set_touchpad(0, 160, 120);
   keys_set_defaults(key_bindings);
 }
 
@@ -695,12 +910,19 @@ static void test_keys(void)
         (SWIPE_DIR_UP | SWIPE_DIR_RIGHT), "4:3 normalized components have equal weights");
   CHECK(touchpad_swipe_direction_mask(32, 24, 320, 240, 10, 50) == 0,
         "lower sensitivity suppresses weaker movement");
+  CHECK(touchpad_swipe_direction_mask(8, 0, 320, 240, 10, 50) == 0 &&
+        touchpad_swipe_direction_mask(8, 0, 320, 240, 10, 300) == SWIPE_DIR_RIGHT,
+        "swipe sensitivity supports the 50%% to 300%% range");
   CHECK(touchpad_swipe_direction_mask(32, 24, 320, 240, 5, 50) ==
         (SWIPE_DIR_UP | SWIPE_DIR_RIGHT), "smaller dead zone picks up the same movement");
   CHECK(touchpad_swipe_direction_mask(-64, -48, 320, 240, 10, 100) ==
         (SWIPE_DIR_DOWN | SWIPE_DIR_LEFT), "down-left swipe direction");
   CHECK(touchpad_swipe_direction_mask(20, 0, 0, 240, 10, 100) == 0,
         "zero width is safe");
+  CHECK(touchpad_sensitivity_percent(0) == 50 &&
+        touchpad_sensitivity_percent(2) == 100 &&
+        touchpad_sensitivity_percent(10) == 300,
+        "shared touchpad sensitivity selector maps its full range");
 
   b = binding_unpack(KEY_SWIPE_RIGHT | (KEY_SHIFT << 8));
   CHECK(b.key == KEY_SWIPE_RIGHT && b.with == KEY_SHIFT,
@@ -751,6 +973,7 @@ static void test_config(void)
 {
   char path[600], old_path[600], rom[600], game_cfg[600];
   FILE *f;
+  u32 prior_config[100];
   u32 old[37];
 
   snprintf(main_path, sizeof(main_path), "%s", dir);
@@ -775,10 +998,18 @@ static void test_config(void)
   nspire_rom_buffer_size_choice = 12;
   nspire_touchpad_swipe = 0;
   nspire_touchpad_deadzone = 5;
-  nspire_touchpad_sensitivity = 6;
+  nspire_touchpad_sensitivity = 10;
+  nspire_touchpad_click_dpad = 1;
+  nspire_touchpad_stick_enabled = 1;
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_UP] = BUTTON_A | BUTTON_L;
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_DOWN] = BUTTON_B | BUTTON_R;
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_LEFT] = BUTTON_SELECT | BUTTON_START;
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_RIGHT] = BUTTON_UP | BUTTON_DOWN;
   nspire_touchpad_glide_enabled = 1;
   nspire_touchpad_glide_aspect_mode = GLIDE_ASPECT_EQUAL;
   nspire_touchpad_glide_deadzone = 31;
+  nspire_touchpad_glide_sensitivity = 10;
+  nspire_touchpad_stick_sensitivity = 0;
   nspire_touchpad_glide_invert_x = 1;
   nspire_touchpad_glide_invert_y = 0;
   nspire_touchpad_glide_smoothing = 1;
@@ -790,7 +1021,7 @@ static void test_config(void)
   nspire_touchpad_glide_masks[GLIDE_DIR_LEFT] = BUTTON_LEFT | BUTTON_START;
   nspire_touchpad_glide_masks[GLIDE_DIR_RIGHT] = BUTTON_DOWN | BUTTON_L;
   CHECK(nspire_config_save() == 0, "save");
-  CHECK(file_size(path) == 388, "gpsp_qol.cfg.tns is %ld bytes", file_size(path));
+  CHECK(file_size(path) == 408, "gpsp_qol.cfg.tns is %ld bytes", file_size(path));
   CHECK(file_size(old_path) < 0, "older builds' gpsp.cfg.tns left alone");
 
   keys_set_defaults(key_bindings);
@@ -804,9 +1035,14 @@ static void test_config(void)
   nspire_touchpad_swipe = 1;
   nspire_touchpad_deadzone = 2;
   nspire_touchpad_sensitivity = 2;
+  nspire_touchpad_click_dpad = 0;
+  nspire_touchpad_stick_enabled = 0;
+  memset(nspire_touchpad_click_dpad_masks, 0, sizeof(nspire_touchpad_click_dpad_masks));
   nspire_touchpad_glide_enabled = 0;
   nspire_touchpad_glide_aspect_mode = GLIDE_ASPECT_4_3;
   nspire_touchpad_glide_deadzone = 8;
+  nspire_touchpad_glide_sensitivity = 2;
+  nspire_touchpad_stick_sensitivity = 2;
   nspire_touchpad_glide_invert_x = 0;
   nspire_touchpad_glide_invert_y = 1;
   nspire_touchpad_glide_smoothing = 0;
@@ -820,8 +1056,16 @@ static void test_config(void)
   CHECK(nspire_fps_overlay == 2 && !nspire_auto_increment && !nspire_save_on_exit && nspire_load_on_start &&
         nspire_cpu_speed == 2 && nspire_rom_buffer_size_choice == 12, "the new settings");
   CHECK(nspire_touchpad_swipe == 0 && nspire_touchpad_deadzone == 5 &&
-        nspire_touchpad_sensitivity == 6, "swipe settings survive save/load");
+        nspire_touchpad_sensitivity == 10, "maximum swipe sensitivity survives save/load");
+  CHECK(nspire_touchpad_click_dpad == 1 && nspire_touchpad_stick_enabled == 1,
+        "click-D-pad and stick toggles survive save/load");
+  CHECK(nspire_touchpad_click_dpad_masks[GLIDE_DIR_UP] == (BUTTON_A | BUTTON_L) &&
+        nspire_touchpad_click_dpad_masks[GLIDE_DIR_DOWN] == (BUTTON_B | BUTTON_R) &&
+        nspire_touchpad_click_dpad_masks[GLIDE_DIR_LEFT] == (BUTTON_SELECT | BUTTON_START) &&
+        nspire_touchpad_click_dpad_masks[GLIDE_DIR_RIGHT] == (BUTTON_UP | BUTTON_DOWN),
+        "all four click-D-pad multi-button maps survive save/load");
   CHECK(nspire_touchpad_glide_enabled == 1 && nspire_touchpad_glide_deadzone == 31 &&
+        nspire_touchpad_glide_sensitivity == 10 && nspire_touchpad_stick_sensitivity == 0 &&
         nspire_touchpad_glide_invert_x == 1 && nspire_touchpad_glide_invert_y == 0 &&
         nspire_touchpad_glide_aspect_mode == GLIDE_ASPECT_EQUAL &&
         nspire_touchpad_glide_smoothing == 1 &&
@@ -834,6 +1078,41 @@ static void test_config(void)
         nspire_touchpad_glide_masks[GLIDE_DIR_LEFT] == (BUTTON_LEFT | BUTTON_START) &&
         nspire_touchpad_glide_masks[GLIDE_DIR_RIGHT] == (BUTTON_DOWN | BUTTON_L),
         "native glide button masks survive save/load");
+
+  /* A GLD3 file predates the stick toggle and custom click maps. Loading it
+   * must retain the click-D-pad toggle and restore safe defaults for additions. */
+  f = fopen(path, "rb");
+  if (f)
+  {
+    size_t got = fread(prior_config, sizeof(prior_config[0]),
+                       sizeof(prior_config) / sizeof(prior_config[0]), f);
+    fclose(f);
+    CHECK(got == sizeof(prior_config) / sizeof(prior_config[0]),
+          "read current config before GLD3 compatibility check");
+    if (got == sizeof(prior_config) / sizeof(prior_config[0]))
+    {
+      prior_config[85] = 0x33444C47u; /* GLD3 */
+      f = fopen(path, "wb");
+      CHECK(f != NULL, "open GLD3 compatibility fixture");
+      if (f)
+      {
+        size_t wrote = fwrite(prior_config, sizeof(prior_config[0]), 97, f);
+        fclose(f);
+        CHECK(wrote == 97, "write 388-byte GLD3 compatibility fixture");
+        nspire_touchpad_stick_enabled = 1;
+        memset(nspire_touchpad_click_dpad_masks, 0,
+               sizeof(nspire_touchpad_click_dpad_masks));
+        CHECK(nspire_config_load() == 0, "load GLD3 config");
+        CHECK(nspire_touchpad_click_dpad == 1 &&
+              nspire_touchpad_stick_enabled == 0 &&
+              nspire_touchpad_click_dpad_masks[GLIDE_DIR_UP] == BUTTON_UP &&
+              nspire_touchpad_click_dpad_masks[GLIDE_DIR_DOWN] == BUTTON_DOWN &&
+              nspire_touchpad_click_dpad_masks[GLIDE_DIR_LEFT] == BUTTON_LEFT &&
+              nspire_touchpad_click_dpad_masks[GLIDE_DIR_RIGHT] == BUTTON_RIGHT,
+              "GLD3 keeps click toggle and defaults new stick/maps safely");
+      }
+    }
+  }
   CHECK(key_bindings[ACTION_A][0].key == KEY_DEL && key_bindings[ACTION_A][1].key == KEY_7, "A's keys");
   CHECK(key_bindings[ACTION_SAVE_STATE][1].key == KEY_S && key_bindings[ACTION_SAVE_STATE][1].with == KEY_SHIFT,
         "combo kept");
@@ -877,6 +1156,7 @@ static void test_config(void)
   CHECK(nspire_touchpad_swipe == 1 && nspire_touchpad_deadzone == 2 &&
         nspire_touchpad_sensitivity == 2, "legacy config gets safe swipe defaults");
   CHECK(nspire_touchpad_glide_enabled == 0 && nspire_touchpad_glide_deadzone == 8 &&
+        nspire_touchpad_glide_sensitivity == 2 && nspire_touchpad_stick_sensitivity == 2 &&
         nspire_touchpad_glide_invert_x == 0 && nspire_touchpad_glide_invert_y == 0 &&
         nspire_touchpad_glide_aspect_mode == GLIDE_ASPECT_4_3 &&
         nspire_touchpad_glide_smoothing == 0 &&
@@ -900,7 +1180,7 @@ static void test_config(void)
    * aren't in it, so whatever was set stays (main() starts from defaults).
    * Saving writes this build's own file and leaves the old one alone. */
   CHECK(nspire_config_save() == 0, "save after the old file");
-  CHECK(file_size(path) == 388 && file_size(old_path) == 148, "files %ld %ld", file_size(path),
+  CHECK(file_size(path) == 408 && file_size(old_path) == 148, "files %ld %ld", file_size(path),
         file_size(old_path));
 
   /* A game's own settings. */
@@ -914,9 +1194,12 @@ static void test_config(void)
   nspire_settings_for = 1;
   nspire_config_settings_for_changed();
   screen_scale = unscaled;   /* the game's own */
+  nspire_touchpad_stick_enabled = 0;
   nspire_touchpad_glide_enabled = 0;
   nspire_touchpad_glide_aspect_mode = GLIDE_ASPECT_EQUAL;
   nspire_touchpad_glide_deadzone = 12;
+  nspire_touchpad_glide_sensitivity = 0;
+  nspire_touchpad_stick_sensitivity = 10;
   nspire_touchpad_glide_smoothing = 1;
   nspire_touchpad_glide_smooth_strength = GLIDE_SMOOTH_LOW;
   nspire_input_separation_mode = INPUT_SEPARATION_ALL;
@@ -925,6 +1208,7 @@ static void test_config(void)
   nspire_config_keys_for_changed();
   key_bindings[ACTION_B][0] = binding_unpack(KEY_9);
   nspire_touchpad_glide_masks[GLIDE_DIR_LEFT] = BUTTON_A | BUTTON_SELECT;
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_RIGHT] = BUTTON_L | BUTTON_R;
   CHECK(nspire_config_save() == 0, "save with a game open");
   CHECK(file_size(game_cfg) > 0, "game file written");
   nspire_config_close_game();
@@ -937,6 +1221,7 @@ static void test_config(void)
   CHECK(nspire_settings_for == 1 && nspire_keys_for == 1, "own settings found");
   CHECK(screen_scale == unscaled && key_bindings[ACTION_B][0].key == KEY_9, "own values used");
   CHECK(nspire_touchpad_glide_enabled == 0 && nspire_touchpad_glide_deadzone == 12 &&
+        nspire_touchpad_glide_sensitivity == 0 && nspire_touchpad_stick_sensitivity == 10 &&
         nspire_touchpad_glide_aspect_mode == GLIDE_ASPECT_EQUAL &&
         nspire_touchpad_glide_smoothing == 1 &&
         nspire_touchpad_glide_smooth_strength == GLIDE_SMOOTH_LOW &&
@@ -944,6 +1229,9 @@ static void test_config(void)
         nspire_input_slice_frames == 4 &&
         nspire_touchpad_glide_masks[GLIDE_DIR_LEFT] == (BUTTON_A | BUTTON_SELECT),
         "game profile restores Glide and input-sharing settings");
+  CHECK(nspire_touchpad_stick_enabled == 0 &&
+        nspire_touchpad_click_dpad_masks[GLIDE_DIR_RIGHT] == (BUTTON_L | BUTTON_R),
+        "game profile restores its stick toggle and click-D-pad mapping");
   frameskip_value = 7;   /* a change while the game has its own settings */
   nspire_config_close_game();
   CHECK(frameskip_value == 4, "all games' frameskip untouched: %u", frameskip_value);
@@ -991,7 +1279,7 @@ static int file_contains(const char *path, const char *text)
 static void test_config_versions(void)
 {
   char path[600], old_path[600], rom[600], game_cfg[600];
-  u32 o[97];
+  u32 o[102];
   FILE *f;
 
   snprintf(main_path, sizeof(main_path), "%s", dir);
@@ -1024,7 +1312,7 @@ static void test_config_versions(void)
   /* A 340-byte settings file from the immediately previous build has combo
    * maps but no Glide fields; it must remain readable with Glide defaults. */
   f = fopen(path, "rb");
-  CHECK(f && fread(o, 4, 97, f) == 97, "read current settings before truncating to the old layout");
+  CHECK(f && fread(o, 4, 102, f) == 102, "read current settings before truncating to the old layout");
   if (f)
     fclose(f);
   write_words(path, o, 85);
@@ -1074,9 +1362,9 @@ static void test_config_versions(void)
   write_words(path, o, 72);
   nspire_config_load();
   CHECK(nspire_cpu_speed == 5, "456 MHz is speed %u now", nspire_cpu_speed);
-  CHECK(nspire_config_save() == 0 && file_size(path) == 388, "saved as this build's");
+  CHECK(nspire_config_save() == 0 && file_size(path) == 408, "saved as this build's");
   f = fopen(path, "rb");
-  CHECK(f && fread(o, 4, 97, f) == 97, "read back");
+  CHECK(f && fread(o, 4, 102, f) == 102, "read back");
   if (f)
     fclose(f);
   CHECK(o[37] == 0x334C4F51u && o[61] == 5 && o[0] == scaled_raw && o[66] == 1,
@@ -1084,11 +1372,24 @@ static void test_config_versions(void)
   CHECK(o[67] == 0x31505753u && o[68] == nspire_touchpad_swipe &&
         o[69] == nspire_touchpad_deadzone && o[70] == nspire_touchpad_sensitivity,
         "swipe options use reserved config words");
-  CHECK(o[85] == 0x33444C47u && o[86] == 0 && o[87] == 8 &&
+  CHECK(o[85] == 0x35444C47u && o[86] == 0 && o[87] == 8 &&
         o[90] == 0 && o[91] == 0 && o[92] == GLIDE_ASPECT_4_3 &&
         o[93] == 0 && o[94] == GLIDE_SMOOTH_MEDIUM &&
-        o[95] == INPUT_SEPARATION_OFF && o[96] == 2,
-        "GLD3 glide and input options use the appended config words");
+        o[95] == INPUT_SEPARATION_OFF && o[96] == 2 &&
+        o[97] == ((u32)BUTTON_UP | ((u32)BUTTON_DOWN << 16)) &&
+        o[98] == ((u32)BUTTON_LEFT | ((u32)BUTTON_RIGHT << 16)) && o[99] == 0 &&
+        o[100] == 2 && o[101] == 2,
+        "GLD5 glide, click maps, stick, sensitivities and input options persist");
+
+  /* GLD4 files gain 100% sensitivity defaults while retaining their settings. */
+  o[85] = 0x34444C47u;
+  write_words(path, o, 100);
+  nspire_touchpad_glide_sensitivity = nspire_touchpad_stick_sensitivity = 10;
+  CHECK(nspire_config_load() == 0 &&
+        nspire_touchpad_glide_sensitivity == 2 &&
+        nspire_touchpad_stick_sensitivity == 2 &&
+        nspire_touchpad_click_dpad_masks[GLIDE_DIR_UP] == BUTTON_UP,
+        "GLD4 loads with 100% sensitivity defaults and preserves click maps");
 
   /* GLD2 preserves aspect settings and gives the new controls safe defaults. */
   o[85] = 0x32444C47u;
@@ -1123,7 +1424,7 @@ static void test_config_versions(void)
   CHECK(screen_scale == scaled_raw && nspire_cpu_speed == 7 && frameskip_value == 6,
         "game file: scale %u cpu %u frameskip %u", screen_scale, nspire_cpu_speed, frameskip_value);
   nspire_config_close_game();
-  CHECK(file_contains(game_cfg, "version=10") && file_contains(game_cfg, "cpu_speed=7"), "rewritten");
+  CHECK(file_contains(game_cfg, "version=12") && file_contains(game_cfg, "cpu_speed=7"), "rewritten");
   nspire_config_open_game(rom);
   CHECK(nspire_cpu_speed == 7 && screen_scale == scaled_raw, "a version 3 file is read as it is");
   screen_scale = unscaled;
@@ -1147,7 +1448,7 @@ static void test_settings_in_program(void)
 {
   char program[600], copy[600], beside[600];
   long bare, stored;
-  u8 data[400];
+  u8 data[408];
   FILE *f;
   int i;
 
@@ -1167,14 +1468,14 @@ static void test_settings_in_program(void)
   CHECK(nspire_config_save() == 0, "save");
   stored = file_size(program);
   CHECK(stored == bare + SELFSTORE_SIZE + 16, "the program file grew by its settings area: %ld", stored);
-  CHECK(selfstore_read(program, data, sizeof(data)) == 388, "388 bytes stored in it");
+  CHECK(selfstore_read(program, data, sizeof(data)) == 408, "408 bytes stored in it");
   f = fopen(program, "rb");
   for (i = 0; f && i < 5000 && fgetc(f) == (i & 0xFF); i++)
     ;
   if (f)
     fclose(f);
   CHECK(i == 5000, "the program's own bytes untouched (%d)", i);
-  CHECK(file_size(copy) == 388, "and the copy in the saves folder");
+  CHECK(file_size(copy) == 408, "and the copy in the saves folder");
 
   /* From the program file first. */
   remove(copy);
@@ -1274,7 +1575,7 @@ static void test_slot_keys(void)
   nspire_config_close_game();
   CHECK(key_bindings[ACTION_UP][1].key == 0 && key_bindings[ACTION_RIGHT][1].key == 0,
         "legacy game's defaults do not overwrite the all-games map");
-  CHECK(file_contains(game_cfg, "version=10"), "the game file is version 10 now");
+  CHECK(file_contains(game_cfg, "version=12"), "the game file is version 12 now");
   remove(game_cfg);
   nspire_compress_saves = 1;
   remove(path);
@@ -1422,6 +1723,10 @@ int main(int argc, char **argv)
   test_swipe_input_pipeline();
   printf("touchpad glide pipeline\n");
   test_glide_input_pipeline();
+  printf("touchpad click D-pad and stick\n");
+  test_click_dpad_and_stick_inputs();
+  printf("glide and stick sensitivity\n");
+  test_glide_stick_sensitivity();
   printf("glide smoothing\n");
   test_glide_smoothing();
   printf("input separation scheduler\n");
