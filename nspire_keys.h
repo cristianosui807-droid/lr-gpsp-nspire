@@ -149,16 +149,27 @@ const char *action_mask_name(unsigned short mask, char *text, size_t size);
 unsigned binding_pack(key_binding b);
 key_binding binding_unpack(unsigned packed);
 
-/* Touchpad swipe settings: dead-zone choices in percent, sensitivity in
- * percent. The coordinate math normalizes each axis against the reported
- * touchpad width/height (4:3 on the CX II), keeping horizontal and vertical
+/* Touchpad swipe settings: dead-zone choices in percent, sensitivity choices
+ * from 50% to 300% in 25% steps. The coordinate math normalizes each axis
+ * against the reported touchpad width/height (4:3 on the CX II), keeping horizontal and vertical
  * components separate and weighted proportionally by how the diagonal was made. */
 #define SWIPE_DEADZONE_CHOICES 7
-#define SWIPE_SENSITIVITY_CHOICES 7
+#define TOUCHPAD_SENSITIVITY_CHOICES 11
+#define SWIPE_SENSITIVITY_CHOICES TOUCHPAD_SENSITIVITY_CHOICES
 extern unsigned nspire_touchpad_swipe;
 extern unsigned nspire_touchpad_deadzone;
 extern unsigned nspire_touchpad_sensitivity;
 extern unsigned nspire_touchpad_diagonal_weight;
+/* While physically clicked, maps touch location to weighted GBA D-pad input. */
+extern unsigned nspire_touchpad_click_dpad;
+/* Absolute-position stick mode; its four outputs use the Glide/Stick maps. */
+extern unsigned nspire_touchpad_stick_enabled;
+
+/* Live Q12 direction vectors for the input-menu touchpad monitor. */
+extern int nspire_touchpad_swipe_visual_x, nspire_touchpad_swipe_visual_y;
+extern int nspire_touchpad_glide_visual_x, nspire_touchpad_glide_visual_y;
+extern int nspire_touchpad_click_visual_x, nspire_touchpad_click_visual_y;
+extern int nspire_touchpad_stick_visual_x, nspire_touchpad_stick_visual_y;
 
 /* Touchpad Glide is independent of the existing origin-based swipe mode.
  * Its four masks use the native BUTTON_* bits from input.h, not ACTION_*'s
@@ -172,6 +183,9 @@ enum nspire_glide_direction
 };
 
 #define NUM_GLIDE_DIRS 4
+/* Click-D-pad components use native BUTTON_* bits and default to the D-pad. */
+extern unsigned short nspire_touchpad_click_dpad_masks[NUM_GLIDE_DIRS];
+extern const char *const click_dpad_dir_names[NUM_GLIDE_DIRS];
 #define GLIDE_DEADZONE_MAX 100
 #define GLIDE_ASPECT_4_3 0
 #define GLIDE_ASPECT_EQUAL 1
@@ -185,6 +199,8 @@ enum nspire_glide_direction
 extern unsigned nspire_touchpad_glide_enabled;
 extern unsigned nspire_touchpad_glide_aspect_mode;
 extern unsigned nspire_touchpad_glide_deadzone;
+extern unsigned nspire_touchpad_glide_sensitivity;
+extern unsigned nspire_touchpad_stick_sensitivity;
 extern unsigned nspire_touchpad_glide_invert_x;
 extern unsigned nspire_touchpad_glide_invert_y;
 extern unsigned nspire_touchpad_glide_smoothing;
@@ -204,6 +220,7 @@ void touchpad_swipe_axis_weights(int dx, int dy, unsigned width,
                                  unsigned *out_dirs,
                                  unsigned *out_x_weight,
                                  unsigned *out_y_weight);
+unsigned touchpad_sensitivity_percent(unsigned choice);
 
 /* Reads the keypad (nspire_input.c). */
 void keys_poll(void);

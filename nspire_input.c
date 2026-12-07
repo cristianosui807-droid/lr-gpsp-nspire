@@ -98,14 +98,28 @@ static unsigned glide_accum_x, glide_accum_y;
 static unsigned glide_hold_remaining_x, glide_hold_remaining_y;
 static int glide_hold_direction_x, glide_hold_direction_y;
 static unsigned short glide_current_buttons[NUM_GLIDE_DIRS];
+static unsigned click_dpad_accum_x, click_dpad_accum_y;
+static int click_dpad_was_pressed, click_dpad_sign_x, click_dpad_sign_y;
+static unsigned short click_dpad_current_buttons[NUM_GLIDE_DIRS];
+static unsigned stick_accum_x, stick_accum_y;
+static int stick_sign_x, stick_sign_y;
+static unsigned short stick_current_buttons[NUM_GLIDE_DIRS];
 static unsigned input_current_layer_idx, input_slice_frame_counter;
 static unsigned input_previous_separation_mode;
+
+static u16 action_mask_to_buttons(unsigned short action_mask);
 
 /* The glide maps use the native bit positions already consumed by gba_buttons. */
 const unsigned short touchpad_glide_button_bits[NUM_GBA_ACTIONS] =
 {
   BUTTON_UP, BUTTON_DOWN, BUTTON_LEFT, BUTTON_RIGHT,
   BUTTON_A, BUTTON_B, BUTTON_L, BUTTON_R, BUTTON_START, BUTTON_SELECT
+};
+
+/* Preserve the former pressed-D-pad behavior until the user edits its maps. */
+unsigned short nspire_touchpad_click_dpad_masks[NUM_GLIDE_DIRS] =
+{
+  BUTTON_UP, BUTTON_DOWN, BUTTON_LEFT, BUTTON_RIGHT
 };
 
 static void touchpad_initialize(void)
@@ -139,9 +153,32 @@ static void touchpad_glide_reset(void)
   glide_hold_remaining_x = glide_hold_remaining_y = 0;
   glide_hold_direction_x = glide_hold_direction_y = 0;
   memset(glide_current_buttons, 0, sizeof(glide_current_buttons));
+  nspire_touchpad_glide_visual_x = nspire_touchpad_glide_visual_y = 0;
 }
 
-/* Integer square root used only after a movement crosses the deadzone. */
+/* A scalar gain rises from 1.0 at pad center to 1.5 at an edge. Applying
+ * the same gain to both axes preserves the measured glide angle. */
+static unsigned touchpad_glide_edge_gain_q12(const touchpad_report_t *report)
+{
+  int x = (int)report->x - (int)(touchpad_width / 2u);
+  int y = (int)report->y - (int)(touchpad_height / 2u);
+  unsigned edge_x, edge_y, edge;
+
+  if (x < 0) x = -x;
+  if (y < 0) y = -y;
+  if (x > (int)(touchpad_width / 2u)) x = (int)(touchpad_width / 2u);
+  if (y > (int)(touchpad_height / 2u)) y = (int)(touchpad_height / 2u);
+  edge_x = touchpad_width > 1u ?
+           (unsigned)x * GLIDE_WEIGHT_ONE / (touchpad_width / 2u) : 0u;
+  edge_y = touchpad_height > 1u ?
+           (unsigned)y * GLIDE_WEIGHT_ONE / (touchpad_height / 2u) : 0u;
+  edge = edge_x > edge_y ? edge_x : edge_y;
+  if (edge > GLIDE_WEIGHT_ONE)
+    edge = GLIDE_WEIGHT_ONE;
+  return GLIDE_WEIGHT_ONE + edge / 2u;
+}
+
+/* Integer square root for the fixed-point touchpad direction vectors. */
 static unsigned touchpad_glide_isqrt(unsigned value)
 {
   unsigned result = 0;
@@ -163,6 +200,219 @@ static unsigned touchpad_glide_isqrt(unsigned value)
     bit >>= 2;
   }
   return result;
+}
+
+/* Reset the click-D-pad state when the physical click ends. */
+static void touchpad_click_dpad_reset(void)
+{
+  click_dpad_accum_x = click_dpad_accum_y = 0;
+  click_dpad_was_pressed = 0;
+  click_dpad_sign_x = click_dpad_sign_y = 0;
+  memset(click_dpad_current_buttons, 0, sizeof(click_dpad_current_buttons));
+  nspire_touchpad_click_visual_x = nspire_touchpad_click_visual_y = 0;
+}
+
+static void touchpad_stick_reset(void)
+{
+  stick_accum_x = stick_accum_y = 0;
+  stick_sign_x = stick_sign_y = 0;
+  memset(stick_current_buttons, 0, sizeof(stick_current_buttons));
+  nspire_touchpad_stick_visual_x = nspire_touchpad_stick_visual_y = 0;
+}
+
+/* Approximate the weighted analog direction with independent digital pulses. */
+static int touchpad_click_dpad_axis_pulse(int weight, unsigned *accum)
+{
+  unsigned amount = (unsigned)(weight < 0 ? -weight : weight);
+
+  if (!amount)
+  {
+    *accum = 0;
+    return 0;
+  }
+  *accum += amount;
+  if (*accum >= GLIDE_WEIGHT_ONE)
+  {
+    *accum -= GLIDE_WEIGHT_ONE;
+    return 1;
+  }
+  return 0;
+}
+
+/* A physical click uses the absolute contact point as a weighted D-pad.
+ * Scaling by the 4:3 pad aspect (W:H; equivalently H:W = 3:4) keeps the
+ * digital pulse proportions tied to the touchpad's physical directions. */
+static void touchpad_click_dpad_update(const touchpad_report_t *report)
+{
+  int dx, dy, vx, vy, wx, wy, sign_x, sign_y;
+  unsigned weight_x, weight_y, abs_vx, abs_vy, magnitude_sq, magnitude, deadzone;
+  unsigned short *buttons = click_dpad_current_buttons;
+
+  memset(buttons, 0, sizeof(click_dpad_current_buttons));
+  nspire_touchpad_click_visual_x = nspire_touchpad_click_visual_y = 0;
+  if (!nspire_touchpad_click_dpad || !touchpad_available ||
+      !report->contact || !report->pressed)
+  {
+    touchpad_click_dpad_reset();
+    return;
+  }
+
+  dx = (int)report->x - (int)(touchpad_width / 2u);
+  dy = (int)report->y - (int)(touchpad_height / 2u);
+  if (dx > (int)(touchpad_width / 2u))
+    dx = (int)(touchpad_width / 2u);
+  else if (dx < -(int)(touchpad_width / 2u))
+    dx = -(int)(touchpad_width / 2u);
+  if (dy > (int)(touchpad_height / 2u))
+    dy = (int)(touchpad_height / 2u);
+  else if (dy < -(int)(touchpad_height / 2u))
+    dy = -(int)(touchpad_height / 2u);
+
+  if (nspire_touchpad_glide_invert_x)
+    dx = -dx;
+  if (nspire_touchpad_glide_invert_y)
+    dy = -dy;
+  weight_x = nspire_touchpad_glide_aspect_mode == GLIDE_ASPECT_EQUAL ? 1u : 4u;
+  weight_y = nspire_touchpad_glide_aspect_mode == GLIDE_ASPECT_EQUAL ? 1u : 3u;
+  /* Ndless touchpad y increases bottom-to-top, so positive vy is Up. */
+  vx = (dx * (int)weight_x * (int)GLIDE_WEIGHT_ONE) / (int)touchpad_width;
+  vy = (dy * (int)weight_y * (int)GLIDE_WEIGHT_ONE) / (int)touchpad_height;
+  abs_vx = (unsigned)(vx < 0 ? -vx : vx);
+  abs_vy = (unsigned)(vy < 0 ? -vy : vy);
+  magnitude_sq = abs_vx * abs_vx + abs_vy * abs_vy;
+  magnitude = touchpad_glide_isqrt(magnitude_sq);
+
+  deadzone = (nspire_touchpad_glide_deadzone % (GLIDE_DEADZONE_MAX + 1u)) *
+             GLIDE_WEIGHT_ONE * (weight_y == 3u ? 3u : 1u) / 100u;
+  /* Share glide's center deadzone, normalized to the selected aspect mode. */
+  if (!magnitude || magnitude <= deadzone)
+  {
+    click_dpad_accum_x = click_dpad_accum_y = 0;
+    click_dpad_sign_x = click_dpad_sign_y = 0;
+    click_dpad_was_pressed = 1;
+    return;
+  }
+
+  wx = (vx * (int)GLIDE_WEIGHT_ONE) / (int)magnitude;
+  wy = (vy * (int)GLIDE_WEIGHT_ONE) / (int)magnitude;
+  nspire_touchpad_click_visual_x = wx;
+  nspire_touchpad_click_visual_y = wy;
+  sign_x = (wx > 0) - (wx < 0);
+  sign_y = (wy > 0) - (wy < 0);
+
+  /* Prime a new click or direction so its first pulse is immediate. */
+  if (!click_dpad_was_pressed)
+  {
+    click_dpad_accum_x = click_dpad_accum_y = GLIDE_WEIGHT_ONE - 1u;
+    click_dpad_sign_x = click_dpad_sign_y = 0;
+  }
+  if (!sign_x)
+    click_dpad_accum_x = 0;
+  else if (sign_x != click_dpad_sign_x)
+    click_dpad_accum_x = GLIDE_WEIGHT_ONE - 1u;
+  if (!sign_y)
+    click_dpad_accum_y = 0;
+  else if (sign_y != click_dpad_sign_y)
+    click_dpad_accum_y = GLIDE_WEIGHT_ONE - 1u;
+  click_dpad_sign_x = sign_x;
+  click_dpad_sign_y = sign_y;
+
+  if (touchpad_click_dpad_axis_pulse(wx, &click_dpad_accum_x))
+    buttons[wx > 0 ? GLIDE_DIR_RIGHT : GLIDE_DIR_LEFT] =
+      nspire_touchpad_click_dpad_masks[wx > 0 ? GLIDE_DIR_RIGHT : GLIDE_DIR_LEFT];
+  if (touchpad_click_dpad_axis_pulse(wy, &click_dpad_accum_y))
+    buttons[wy > 0 ? GLIDE_DIR_UP : GLIDE_DIR_DOWN] =
+      nspire_touchpad_click_dpad_masks[wy > 0 ? GLIDE_DIR_UP : GLIDE_DIR_DOWN];
+  click_dpad_was_pressed = 1;
+}
+
+/* Position-based virtual stick. The radial response uses glide's aspect,
+ * inversion, and deadzone settings; a lifted finger always recenters it. */
+static void touchpad_stick_update(const touchpad_report_t *report,
+                                  int click_dpad_pressed)
+{
+  int dx, dy, vx, vy, wx, wy, sign_x, sign_y;
+  unsigned weight_x, weight_y, abs_vx, abs_vy, magnitude_sq, magnitude;
+  unsigned deadzone, scaled_magnitude, sensitivity;
+
+  memset(stick_current_buttons, 0, sizeof(stick_current_buttons));
+  if (!nspire_touchpad_stick_enabled || !touchpad_available ||
+      !report->contact || click_dpad_pressed)
+  {
+    touchpad_stick_reset();
+    return;
+  }
+
+  dx = (int)report->x - (int)(touchpad_width / 2u);
+  dy = (int)report->y - (int)(touchpad_height / 2u);
+  if (dx > (int)(touchpad_width / 2u)) dx = (int)(touchpad_width / 2u);
+  if (dx < -(int)(touchpad_width / 2u)) dx = -(int)(touchpad_width / 2u);
+  if (dy > (int)(touchpad_height / 2u)) dy = (int)(touchpad_height / 2u);
+  if (dy < -(int)(touchpad_height / 2u)) dy = -(int)(touchpad_height / 2u);
+  if (nspire_touchpad_glide_invert_x) dx = -dx;
+  if (nspire_touchpad_glide_invert_y) dy = -dy;
+
+  weight_x = nspire_touchpad_glide_aspect_mode == GLIDE_ASPECT_EQUAL ? 1u : 4u;
+  weight_y = nspire_touchpad_glide_aspect_mode == GLIDE_ASPECT_EQUAL ? 1u : 3u;
+  vx = (dx * (int)weight_x * (int)GLIDE_WEIGHT_ONE) / (int)touchpad_width;
+  vy = (dy * (int)weight_y * (int)GLIDE_WEIGHT_ONE) / (int)touchpad_height;
+  sensitivity = touchpad_sensitivity_percent(nspire_touchpad_stick_sensitivity);
+  vx = (vx * (int)sensitivity) / 100;
+  vy = (vy * (int)sensitivity) / 100;
+  abs_vx = (unsigned)(vx < 0 ? -vx : vx);
+  abs_vy = (unsigned)(vy < 0 ? -vy : vy);
+  magnitude_sq = abs_vx * abs_vx + abs_vy * abs_vy;
+  magnitude = touchpad_glide_isqrt(magnitude_sq);
+  if (!magnitude)
+  {
+    touchpad_stick_reset();
+    return;
+  }
+
+  /* Clamp to a circular stick gate, then remap the deadzone to full range. */
+  if (magnitude > GLIDE_WEIGHT_ONE)
+  {
+    vx = (vx * (int)GLIDE_WEIGHT_ONE) / (int)magnitude;
+    vy = (vy * (int)GLIDE_WEIGHT_ONE) / (int)magnitude;
+    magnitude = GLIDE_WEIGHT_ONE;
+  }
+  deadzone = (nspire_touchpad_glide_deadzone % (GLIDE_DEADZONE_MAX + 1u)) *
+             GLIDE_WEIGHT_ONE / 100u;
+  if (magnitude <= deadzone || deadzone >= GLIDE_WEIGHT_ONE)
+  {
+    touchpad_stick_reset();
+    return;
+  }
+  scaled_magnitude = ((magnitude - deadzone) * GLIDE_WEIGHT_ONE) /
+                     (GLIDE_WEIGHT_ONE - deadzone);
+  wx = (vx * (int)scaled_magnitude) / (int)magnitude;
+  wy = (vy * (int)scaled_magnitude) / (int)magnitude;
+  nspire_touchpad_stick_visual_x = wx;
+  nspire_touchpad_stick_visual_y = wy;
+  sign_x = (wx > 0) - (wx < 0);
+  sign_y = (wy > 0) - (wy < 0);
+
+  if (!sign_x)
+    stick_accum_x = 0;
+  else if (sign_x != stick_sign_x)
+    stick_accum_x = GLIDE_WEIGHT_ONE - 1u;
+  if (!sign_y)
+    stick_accum_y = 0;
+  else if (sign_y != stick_sign_y)
+    stick_accum_y = GLIDE_WEIGHT_ONE - 1u;
+  stick_sign_x = sign_x;
+  stick_sign_y = sign_y;
+
+  if (touchpad_click_dpad_axis_pulse(wx, &stick_accum_x))
+  {
+    unsigned dir = wx > 0 ? GLIDE_DIR_RIGHT : GLIDE_DIR_LEFT;
+    stick_current_buttons[dir] = nspire_touchpad_glide_masks[dir];
+  }
+  if (touchpad_click_dpad_axis_pulse(wy, &stick_accum_y))
+  {
+    unsigned dir = wy > 0 ? GLIDE_DIR_UP : GLIDE_DIR_DOWN;
+    stick_current_buttons[dir] = nspire_touchpad_glide_masks[dir];
+  }
 }
 
 /* Digital buttons approximate an axis weight with a Q12 duty-cycle pulse. */
@@ -221,7 +471,7 @@ static void touchpad_glide_update(const touchpad_report_t *report)
   int dx, dy, vx, vy, new_wx, new_wy;
   unsigned weight_x, weight_y, deadzone, abs_vx, abs_vy;
   unsigned magnitude_sq, deadzone_sq, magnitude;
-  unsigned smoothing, strength, hold_frames;
+  unsigned smoothing, strength, hold_frames, sensitivity;
 
   if (!nspire_touchpad_glide_enabled)
   {
@@ -267,6 +517,7 @@ static void touchpad_glide_update(const touchpad_report_t *report)
     glide_hold_remaining_x = glide_hold_remaining_y = 0;
     glide_hold_direction_x = glide_hold_direction_y = 0;
     memset(glide_current_buttons, 0, sizeof(glide_current_buttons));
+    nspire_touchpad_glide_visual_x = nspire_touchpad_glide_visual_y = 0;
     return;
   }
 
@@ -291,6 +542,14 @@ static void touchpad_glide_update(const touchpad_report_t *report)
    * shorter weighted touchpad span (3 in 4:3 mode, 1 in equal mode). */
   vx = (dx * (int)weight_x * (int)GLIDE_WEIGHT_ONE) / (int)touchpad_width;
   vy = (dy * (int)weight_y * (int)GLIDE_WEIGHT_ONE) / (int)touchpad_height;
+  {
+    unsigned edge_gain = touchpad_glide_edge_gain_q12(report);
+    vx = (vx * (int)edge_gain) / (int)GLIDE_WEIGHT_ONE;
+    vy = (vy * (int)edge_gain) / (int)GLIDE_WEIGHT_ONE;
+  }
+  sensitivity = touchpad_sensitivity_percent(nspire_touchpad_glide_sensitivity);
+  vx = (vx * (int)sensitivity) / 100;
+  vy = (vy * (int)sensitivity) / 100;
   abs_vx = (unsigned)(vx < 0 ? -vx : vx);
   abs_vy = (unsigned)(vy < 0 ? -vy : vy);
   magnitude_sq = abs_vx * abs_vx + abs_vy * abs_vy;
@@ -388,6 +647,8 @@ static void touchpad_glide_update(const touchpad_report_t *report)
   /* A sub-deadzone pause leaves the anchor and latched weights untouched, so
    * the last direction keeps pulsing until movement changes it or contact lifts. */
   memset(glide_current_buttons, 0, sizeof(glide_current_buttons));
+  nspire_touchpad_glide_visual_x = glide_latched_wx;
+  nspire_touchpad_glide_visual_y = glide_latched_wy;
   if (smoothing)
   {
     int active_x = touchpad_glide_axis_held(glide_latched_wx, &glide_accum_x,
@@ -428,14 +689,11 @@ static void set_virtual_key(u32 *mask, unsigned key)
 static u32 touchpad_swipe_keys(const touchpad_report_t *report)
 {
   static const unsigned deadzones[SWIPE_DEADZONE_CHOICES] = { 3, 5, 8, 10, 12, 15, 20 };
-  static const unsigned sensitivities[SWIPE_SENSITIVITY_CHOICES] = { 50, 75, 100, 125, 175, 150, 200 };
-  static const unsigned sens_table[SWIPE_SENSITIVITY_CHOICES] = { 50, 75, 100, 125, 150, 175, 200 };
   unsigned directions, deadzone, sensitivity;
   unsigned x_weight = 0, y_weight = 0;
   int dx, dy;
   u32 mask = 0;
 
-  (void)sensitivities;
   if (!nspire_touchpad_swipe || !report->contact)
   {
     swipe_contact_active = 0;
@@ -444,6 +702,7 @@ static u32 touchpad_swipe_keys(const touchpad_report_t *report)
     swipe_y_weight = 0;
     swipe_x_accum = 0;
     swipe_y_accum = 0;
+    nspire_touchpad_swipe_visual_x = nspire_touchpad_swipe_visual_y = 0;
     return 0;
   }
 
@@ -458,6 +717,7 @@ static u32 touchpad_swipe_keys(const touchpad_report_t *report)
     swipe_y_weight = 0;
     swipe_x_accum = 100;
     swipe_y_accum = 100;
+    nspire_touchpad_swipe_visual_x = nspire_touchpad_swipe_visual_y = 0;
     return 0;
   }
 
@@ -467,7 +727,7 @@ static u32 touchpad_swipe_keys(const touchpad_report_t *report)
   dx = (int)report->x - (int)swipe_origin_x;
   dy = (int)report->y - (int)swipe_origin_y;
   deadzone = deadzones[nspire_touchpad_deadzone % SWIPE_DEADZONE_CHOICES];
-  sensitivity = sens_table[nspire_touchpad_sensitivity % SWIPE_SENSITIVITY_CHOICES];
+  sensitivity = touchpad_sensitivity_percent(nspire_touchpad_sensitivity);
 
   touchpad_swipe_axis_weights(dx, dy, touchpad_width, touchpad_height,
                               deadzone, sensitivity,
@@ -475,6 +735,12 @@ static u32 touchpad_swipe_keys(const touchpad_report_t *report)
   swipe_raw_directions = directions;
   swipe_x_weight = x_weight;
   swipe_y_weight = y_weight;
+  nspire_touchpad_swipe_visual_x =
+    (directions & SWIPE_DIR_LEFT ? -(int)x_weight : (int)x_weight) *
+    (int)GLIDE_WEIGHT_ONE / 100;
+  nspire_touchpad_swipe_visual_y =
+    (directions & SWIPE_DIR_DOWN ? -(int)y_weight : (int)y_weight) *
+    (int)GLIDE_WEIGHT_ONE / 100;
 
   /* Split any diagonal movement into separate horizontal (LEFT/RIGHT) and
    * vertical (UP/DOWN) inputs, weighted proportionally to how the diagonal
@@ -532,19 +798,31 @@ static u32 touchpad_swipe_keys(const touchpad_report_t *report)
 
 void keys_poll(void)
 {
-  touchpad_report_t report;
+  touchpad_report_t report, released_report;
   u32 touchpad_pressed = 0;
+  int click_dpad_pressed;
   unsigned i;
 
   memset(&report, 0, sizeof(report));
   touchpad_initialize();
   touchpad_scan(&report);
   current_touchpad_arrow = report.arrow;
-  if (nspire_touchpad_swipe)
+  touchpad_click_dpad_update(&report);
+  click_dpad_pressed = nspire_touchpad_click_dpad && touchpad_available &&
+                       report.contact && report.pressed;
+  touchpad_stick_update(&report, click_dpad_pressed);
+  if (click_dpad_pressed)
   {
-    /* In swipe mode, touching/pressing an edge is not a directional input.
-     * Only relative contact movement creates SW-* keys. Retain the old center
-     * click behavior; turning swipe mode off restores the original edge arrows. */
+    /* Keep the regular center-click menu action; suppress touchpad arrows. */
+    if (report.arrow == TPAD_ARROW_CLICK)
+      touchpad_pressed = 0x00000002;
+  }
+  else if (nspire_touchpad_swipe ||
+           ((nspire_touchpad_glide_enabled || nspire_touchpad_stick_enabled) &&
+            report.contact))
+  {
+    /* Swipe, glide, and stick modes use raw contact coordinates, not the
+     * hardware's arrow zones. Retain the old center-click menu action. */
     if (report.arrow == TPAD_ARROW_CLICK)
       touchpad_pressed = 0x00000002;
   }
@@ -571,10 +849,24 @@ void keys_poll(void)
   current_keys[0] = HW_READ(HW_KEYPAD) | (on_key_pressed() ? 0x200 : 0);
   current_keys[1] = HW_READ(HW_KEYPAD + 4);
   current_keys[2] = HW_READ(HW_KEYPAD + 8);
-  current_keys[3] = (HW_READ(HW_KEYPAD + 12) & TOUCHPAD_KEYS_MASK) | touchpad_pressed;
-  current_keys[4] = touchpad_swipe_keys(&report);
-  if (nspire_touchpad_glide_enabled || glide_was_enabled)
-    touchpad_glide_update(&report);
+  current_keys[3] = HW_READ(HW_KEYPAD + 12) & TOUCHPAD_KEYS_MASK;
+  if (click_dpad_pressed)
+    current_keys[3] &= ~0x00FF0000u; /* Suppress raw touchpad arrow bits. */
+  current_keys[3] |= touchpad_pressed;
+  if (click_dpad_pressed)
+  {
+    /* Do not replay motion made while clicked as a swipe after release. */
+    memset(&released_report, 0, sizeof(released_report));
+    current_keys[4] = touchpad_swipe_keys(&released_report);
+    if (nspire_touchpad_glide_enabled || glide_was_enabled)
+      touchpad_glide_update(&released_report);
+  }
+  else
+  {
+    current_keys[4] = touchpad_swipe_keys(&report);
+    if (nspire_touchpad_glide_enabled || glide_was_enabled)
+      touchpad_glide_update(&report);
+  }
 
   for (i = 0; i < NUM_KEY_WORDS; i++)
     new_keys[i] &= current_keys[i];
@@ -935,6 +1227,14 @@ static unsigned collect_active_input_sources(ActiveInputSource *sources)
   if (key_down(KEY_3) && !key_is_bound(KEY_3))
     append_input_source(sources, &count, BUTTON_DOWN | BUTTON_RIGHT);
 
+  /* Treat each weighted click-D-pad direction as its own input source. */
+  for (i = 0; i < NUM_GLIDE_DIRS; i++)
+    append_input_source(sources, &count, click_dpad_current_buttons[i]);
+
+  /* Stick axes are independent weighted sources, like glide directions. */
+  for (i = 0; i < NUM_GLIDE_DIRS; i++)
+    append_input_source(sources, &count, stick_current_buttons[i]);
+
   if (nspire_touchpad_glide_enabled)
     for (i = 0; i < NUM_GLIDE_DIRS; i++)
       append_input_source(sources, &count, glide_current_buttons[i]);
@@ -1065,6 +1365,14 @@ u32 nspire_input_frame(void)
     if (nspire_touchpad_glide_enabled)
       for (i = 0; i < NUM_GLIDE_DIRS; i++)
         gba_buttons |= glide_current_buttons[i];
+
+    /* Merge click-D-pad components without replacing keypad or swipe inputs. */
+    for (i = 0; i < NUM_GLIDE_DIRS; i++)
+      gba_buttons |= click_dpad_current_buttons[i];
+
+    /* Merge the absolute-position stick without cancelling other inputs. */
+    for (i = 0; i < NUM_GLIDE_DIRS; i++)
+      gba_buttons |= stick_current_buttons[i];
   }
 
   if ((gba_buttons | old_key) != old_key)
@@ -1087,6 +1395,8 @@ void nspire_input_release_all(void)
 {
   old_key = 0;
   touchpad_glide_reset();
+  touchpad_click_dpad_reset();
+  touchpad_stick_reset();
   input_current_layer_idx = 0;
   input_slice_frame_counter = 0;
   input_previous_separation_mode = nspire_input_separation_mode % 3u;

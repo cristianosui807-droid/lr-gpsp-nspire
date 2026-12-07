@@ -792,7 +792,9 @@ typedef enum
   KEY_BINDING_OPTION      = 0x20,  /* Nspire: an action's two key bindings */
   SWIPE_MULTI_OPTION      = 0x40,  /* Nspire: a swipe direction's multi-GBA mask */
   COMBO_SLOT_OPTION       = 0x80,  /* Nspire: a custom key/swipe -> multi-GBA mask */
-  GLIDE_MULTI_OPTION      = 0x100  /* Nspire: a relative-glide multi-GBA mask */
+  GLIDE_MULTI_OPTION      = 0x100, /* Nspire: a relative-glide multi-GBA mask */
+  CLICK_DPAD_MULTI_OPTION = 0x200, /* Nspire: a click-D-pad multi-GBA mask */
+  TOUCHPAD_VISUALIZER_OPTION = 0x400
 } menu_option_type_enum;
 
 struct _menu_type
@@ -895,8 +897,25 @@ typedef struct _menu_type menu_type;
 {                                                                             \
   NULL, NULL, NULL, NULL, NULL, NULL, dir_index,                              \
   "Enter opens the GBA multi-control checklist\n"                            \
-  "for this relative glide direction.",                                     \
+  "for relative glide and stick directions.",                               \
   line_number, GLIDE_MULTI_OPTION                                             \
+}
+
+/* A multi-button mapping for one physical-click touchpad direction. */
+#define click_dpad_multi_option(dir_index, line_number)                       \
+{                                                                             \
+  NULL, NULL, NULL, NULL, NULL, NULL, dir_index,                              \
+  "Enter opens the multi-control checklist\n"                                \
+  "for this pressed touchpad direction.",                                   \
+  line_number, CLICK_DPAD_MULTI_OPTION                                        \
+}
+
+#define touchpad_visualizer_option(line_number)                               \
+{                                                                             \
+  NULL, NULL, NULL, NULL, NULL, NULL, 0,                                      \
+  "Live X/Y component weights for swipe, glide,\n"                           \
+  "pressed D-pad, and stick inputs.",                                        \
+  line_number, TOUCHPAD_VISUALIZER_OPTION                                     \
 }
 
 /* The main menu's slot lines, and the last line of options on the screen
@@ -1276,6 +1295,51 @@ static void gui_edit_glide_mask(const char *title, unsigned short *io_mask)
   }
   keys_wait_release();
 }
+
+#define TOUCHPAD_VISUAL_Q12 4096
+
+static int touchpad_visual_percent(int value)
+{
+  int percent = value * 100 / TOUCHPAD_VISUAL_Q12;
+  if (percent > 100) percent = 100;
+  if (percent < -100) percent = -100;
+  return percent;
+}
+
+static void gui_draw_touchpad_visualizer(void)
+{
+  char line[64];
+  static const char *const labels[4] = { "Swipe", "Glide", "Press", "Stick" };
+  const int values[4][2] =
+  {
+    { nspire_touchpad_swipe_visual_x, nspire_touchpad_swipe_visual_y },
+    { nspire_touchpad_glide_visual_x, nspire_touchpad_glide_visual_y },
+    { nspire_touchpad_click_visual_x, nspire_touchpad_click_visual_y },
+    { nspire_touchpad_stick_visual_x, nspire_touchpad_stick_visual_y }
+  };
+  int i;
+
+  print_string_pad("Live touchpad vector (X,Y percent)", COLOR_ACTIVE_ITEM,
+                   COLOR_BG, 8, 210, 50);
+  for (i = 0; i < 4; i++)
+  {
+    snprintf(line, sizeof(line), "%s  X:%+4d%%  Y:%+4d%%", labels[i],
+             touchpad_visual_percent(values[i][0]),
+             touchpad_visual_percent(values[i][1]));
+    print_string_pad(line, COLOR_HELP_TEXT, COLOR_BG, 8, 220 + i * 10, 50);
+  }
+  print_string_pad("Swipe/glide/press use direction duty; stick recenters on lift.",
+                   COLOR_HELP_TEXT, COLOR_BG, 8, 260, 58);
+}
+
+static void touchpad_visual_directions(int x, int y, char out[3])
+{
+  out[0] = y > TOUCHPAD_VISUAL_Q12 / 20 ? 'U' :
+           y < -TOUCHPAD_VISUAL_Q12 / 20 ? 'D' : '-';
+  out[1] = x > TOUCHPAD_VISUAL_Q12 / 20 ? 'R' :
+           x < -TOUCHPAD_VISUAL_Q12 / 20 ? 'L' : '-';
+  out[2] = 0;
+}
 #endif
 
 u32 menu(u16 *original_screen)
@@ -1324,7 +1388,11 @@ u32 menu(u16 *original_screen)
     nspire_input_slice_frames = input_slice_frame_choice + 1u;
   }
   u8 *swipe_deadzone_options[] = { "3%", "5%", "8%", "10%", "12%", "15%", "20%" };
-  u8 *swipe_sensitivity_options[] = { "50%", "75%", "100%", "125%", "150%", "175%", "200%" };
+  u8 *swipe_sensitivity_options[] = {
+    (u8 *)"50%", (u8 *)"75%", (u8 *)"100%", (u8 *)"125%", (u8 *)"150%",
+    (u8 *)"175%", (u8 *)"200%", (u8 *)"225%", (u8 *)"250%",
+    (u8 *)"275%", (u8 *)"300%"
+  };
   u8 *swipe_diag_weight_options[] = { "equal H+V (100/100)", "weighted 4:3 angle" };
 
   void menu_reset_keys()
@@ -1373,64 +1441,85 @@ u32 menu(u16 *original_screen)
      &nspire_touchpad_swipe, 2,
      "On: use finger movement, not touch position.\n"
      "Off: restore the old edge-arrow controls.", 34),
+    string_selection_option(NULL, "Touchpad press D-pad", glide_on_off_options,
+     &nspire_touchpad_click_dpad, 2,
+     "While clicked, weighted directions use their own\n"
+     "custom multi-control maps. Swipe/glide resume on release.", 35),
+    click_dpad_multi_option(GLIDE_DIR_UP, 36),
+    click_dpad_multi_option(GLIDE_DIR_DOWN, 37),
+    click_dpad_multi_option(GLIDE_DIR_LEFT, 38),
+    click_dpad_multi_option(GLIDE_DIR_RIGHT, 39),
+    string_selection_option(NULL, "Touchpad stick", glide_on_off_options,
+     &nspire_touchpad_stick_enabled, 2,
+     "Finger position acts as a centered stick. Its axes\n"
+     "use the Glide/Stick maps and recenter on lift.", 40),
+    string_selection_option(NULL, "Stick sensitivity", swipe_sensitivity_options,
+     &nspire_touchpad_stick_sensitivity, TOUCHPAD_SENSITIVITY_CHOICES,
+     "50% to 300% scales stick response from center.\n"
+     "Higher values reach full output closer to center.", 41),
+    touchpad_visualizer_option(42),
     string_selection_option(NULL, "Swipe dead zone", swipe_deadzone_options,
      &nspire_touchpad_deadzone, SWIPE_DEADZONE_CHOICES,
      "Ignore movements below this percent.\n"
-     "X/Y are normalized for the 4:3 touchpad.", 35),
+     "Diagonals now use physical 4:3 angle weighting.", 43),
     string_selection_option(NULL, "Swipe sensitivity", swipe_sensitivity_options,
      &nspire_touchpad_sensitivity, SWIPE_SENSITIVITY_CHOICES,
-     "Higher values pick up smaller swipes.\n"
-     "X/Y act separately; diagonals split into H+V.", 36),
+     "50% to 300% in 25% steps; higher is more sensitive.\n"
+     "X/Y act separately; diagonals split into H+V.", 44),
     string_selection_option(NULL, "Diagonal split", swipe_diag_weight_options,
      &nspire_touchpad_diagonal_weight, 2,
      "Weighted 4:3 angle: splits diagonal swipes into\n"
-     "H and V inputs weighted by 4:3 pad travel.", 37),
+     "H and V inputs weighted by 4:3 pad travel.", 45),
     string_selection_option(NULL, "Touchpad Glide", glide_on_off_options,
      &nspire_touchpad_glide_enabled, 2,
      "Off leaves the existing touchpad modes unchanged.\n"
-     "On maps latched relative finger movement.", 38),
+     "On maps relative movement, boosted near pad edges.", 46),
     string_selection_option(NULL, "Glide weighting", glide_aspect_options,
      &nspire_touchpad_glide_aspect_mode, 2,
      "4:3 matches physical pad angles. Equal treats both\n"
-     "normalized touchpad spans the same.", 39),
+     "normalized touchpad spans the same; Stick shares it.", 47),
     numeric_selection_option(NULL, "Glide deadzone",
      &nspire_touchpad_glide_deadzone, GLIDE_DEADZONE_MAX + 1,
      "Percent of the shorter weighted pad span; smaller\n"
-     "values are more sensitive. Default: 8.", 40),
+     "values are more sensitive. Also used by Stick.", 48),
+    string_selection_option(NULL, "Glide sensitivity", swipe_sensitivity_options,
+     &nspire_touchpad_glide_sensitivity, TOUCHPAD_SENSITIVITY_CHOICES,
+     "50% to 300% changes how much motion crosses the\n"
+     "glide deadzone; higher values detect smaller moves.", 49),
     string_selection_option(NULL, "Invert glide X", glide_on_off_options,
      &nspire_touchpad_glide_invert_x, 2,
-     "Reverse left and right movement.", 41),
+     "Reverse horizontal direction for glide and stick.", 50),
     string_selection_option(NULL, "Invert glide Y", glide_on_off_options,
      &nspire_touchpad_glide_invert_y, 2,
-     "Reverse up and down movement.", 42),
-    glide_multi_option(GLIDE_DIR_UP, 43),
-    glide_multi_option(GLIDE_DIR_DOWN, 44),
-    glide_multi_option(GLIDE_DIR_LEFT, 45),
-    glide_multi_option(GLIDE_DIR_RIGHT, 46),
+     "Reverse vertical direction for glide and stick.", 51),
+    glide_multi_option(GLIDE_DIR_UP, 52),
+    glide_multi_option(GLIDE_DIR_DOWN, 53),
+    glide_multi_option(GLIDE_DIR_LEFT, 54),
+    glide_multi_option(GLIDE_DIR_RIGHT, 55),
     string_selection_option(NULL, "Glide smoothing", glide_on_off_options,
      &nspire_touchpad_glide_smoothing, 2,
      "Filter glide angles and group pulses into short\n"
-     "holds. Off keeps the unsmoothed glide response.", 47),
+     "holds. Off keeps the unsmoothed glide response.", 56),
     string_selection_option(NULL, "Smoothing strength", glide_smooth_strength_options,
      &nspire_touchpad_glide_smooth_strength, 3,
      "Low is most responsive; High smooths more and\n"
-     "uses a longer direction hold.", 48),
+     "uses a longer direction hold.", 57),
     string_selection_option(NULL, "Separate inputs", input_separation_options,
      &nspire_input_separation_mode, 3,
      "Smart keeps single buttons together and slices\n"
-     "multi-button chords. Separate All slices sources.", 49),
+     "multi-button chords. Separate All slices sources.", 58),
     string_selection_option(nspire_input_slice_frames_changed, "Input slice frames",
      input_slice_frame_options, &input_slice_frame_choice, 6,
      "Frames to hold each source layer before advancing\n"
-     "to the next active input.", 50),
+     "to the next active input.", 59),
     string_selection_option(nspire_config_keys_for_changed, "Keys for",
      settings_for_options, &nspire_keys_for, 2,
      "All games, or this game only: the game keeps its\n"
-     "own keys, swipe combos, glide maps, and macros.", 51),
+     "own keys, swipe combos, glide/press maps, and macros.", 60),
     action_option(menu_reset_keys, NULL, "Reset keys to defaults",
      "8 5 4 6, del A, var B, scratch L, doc R, shift\n"
-     "Start, ctrl Select, menu, F, L, S, Q, + and -.", 52),
-    submenu_option(NULL, "Back", "Return to the main menu.", 53)
+     "Start, ctrl Select, menu, F, L, S, Q, + and -.", 61),
+    submenu_option(NULL, "Back", "Return to the main menu.", 62)
   };
 
 
@@ -2215,6 +2304,28 @@ u32 menu(u16 *original_screen)
         snprintf((char *)line_buffer, sizeof(line_buffer), "%s Controls ->",
                  glide_dir_names[dir]);
       }
+#ifdef NSPIRE_BUILD
+      else if(display_option->option_type & CLICK_DPAD_MULTI_OPTION)
+      {
+        u32 dir = display_option->num_options;
+        snprintf((char *)line_buffer, sizeof(line_buffer), "%s Controls ->",
+                 click_dpad_dir_names[dir]);
+      }
+      else if(display_option->option_type & TOUCHPAD_VISUALIZER_OPTION)
+      {
+        char sw[3], gl[3], press[3], stick[3];
+        touchpad_visual_directions(nspire_touchpad_swipe_visual_x,
+                                   nspire_touchpad_swipe_visual_y, sw);
+        touchpad_visual_directions(nspire_touchpad_glide_visual_x,
+                                   nspire_touchpad_glide_visual_y, gl);
+        touchpad_visual_directions(nspire_touchpad_click_visual_x,
+                                   nspire_touchpad_click_visual_y, press);
+        touchpad_visual_directions(nspire_touchpad_stick_visual_x,
+                                   nspire_touchpad_stick_visual_y, stick);
+        snprintf((char *)line_buffer, sizeof(line_buffer),
+                 "Live SW:%s GL:%s Press:%s Stick:%s", sw, gl, press, stick);
+      }
+#endif
       else
 #endif
       if(display_option->option_type & NUMBER_SELECTION_OPTION)
@@ -2251,7 +2362,12 @@ u32 menu(u16 *original_screen)
 
 #ifdef NSPIRE_BUILD
     /* What the last action did, until the next key. */
-    if(menu_status[0])
+    if(current_option->option_type & TOUCHPAD_VISUALIZER_OPTION)
+    {
+      clear_help();
+      gui_draw_touchpad_visualizer();
+    }
+    else if(menu_status[0])
     {
       clear_help();
       print_string_pad(menu_status, COLOR_ACTIVE_ITEM, COLOR_BG, 8, 210, 70);
@@ -2357,6 +2473,13 @@ u32 menu(u16 *original_screen)
           gui_edit_glide_mask(glide_dir_names[dir], &nspire_touchpad_glide_masks[dir]);
           break;
         }
+        if(current_option->option_type & CLICK_DPAD_MULTI_OPTION)
+        {
+          u32 dir = current_option->num_options;
+          gui_edit_glide_mask(click_dpad_dir_names[dir],
+                              &nspire_touchpad_click_dpad_masks[dir]);
+          break;
+        }
         if(current_option->option_type & COMBO_SLOT_OPTION)
         {
           u32 slot = current_option->num_options;
@@ -2400,6 +2523,10 @@ u32 menu(u16 *original_screen)
         else if(current_option->option_type & GLIDE_MULTI_OPTION)
         {
           nspire_touchpad_glide_masks[current_option->num_options] = 0;
+        }
+        else if(current_option->option_type & CLICK_DPAD_MULTI_OPTION)
+        {
+          nspire_touchpad_click_dpad_masks[current_option->num_options] = 0;
         }
         else if(current_option->option_type & COMBO_SLOT_OPTION)
         {

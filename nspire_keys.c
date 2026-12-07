@@ -41,12 +41,20 @@ unsigned nspire_touchpad_swipe = 1;
 unsigned nspire_touchpad_deadzone = 2;
 unsigned nspire_touchpad_sensitivity = 2;
 unsigned nspire_touchpad_diagonal_weight = 1;
+unsigned nspire_touchpad_click_dpad = 0;
+unsigned nspire_touchpad_stick_enabled = 0;
+int nspire_touchpad_swipe_visual_x, nspire_touchpad_swipe_visual_y;
+int nspire_touchpad_glide_visual_x, nspire_touchpad_glide_visual_y;
+int nspire_touchpad_click_visual_x, nspire_touchpad_click_visual_y;
+int nspire_touchpad_stick_visual_x, nspire_touchpad_stick_visual_y;
 
 /* Relative Touchpad Glide starts disabled so existing touchpad behavior is
  * unchanged until the user turns it on. */
 unsigned nspire_touchpad_glide_enabled = 0;
 unsigned nspire_touchpad_glide_aspect_mode = GLIDE_ASPECT_4_3;
 unsigned nspire_touchpad_glide_deadzone = 8;
+unsigned nspire_touchpad_glide_sensitivity = 2;
+unsigned nspire_touchpad_stick_sensitivity = 2;
 unsigned nspire_touchpad_glide_invert_x = 0;
 unsigned nspire_touchpad_glide_invert_y = 0;
 unsigned nspire_touchpad_glide_smoothing = 0;
@@ -74,10 +82,18 @@ const char *const swipe_dir_names[NUM_SWIPE_DIRS] =
 
 const char *const glide_dir_names[NUM_GLIDE_DIRS] =
 {
-  "Glide Up",
-  "Glide Down",
-  "Glide Left",
-  "Glide Right"
+  "Glide/Stick Up",
+  "Glide/Stick Down",
+  "Glide/Stick Left",
+  "Glide/Stick Right"
+};
+
+const char *const click_dpad_dir_names[NUM_GLIDE_DIRS] =
+{
+  "Press Up",
+  "Press Down",
+  "Press Left",
+  "Press Right"
 };
 
 static const char *const short_gba_names[NUM_GBA_ACTIONS] =
@@ -172,9 +188,9 @@ void keys_add_swipe_defaults_if_free(key_binding bindings[NUM_ACTIONS][KEY_SLOTS
  * against the 4:3 touchpad dimensions (width vs. height).
  *
  * How the 4:3 weighting works:
- * 1. Raw dx is divided by `width` (e.g. 320) and raw dy is divided by `height`
- *    (e.g. 240) using high-precision integer math (0..10000 scale) so that
- *    physical fraction of touchpad travel is compared on equal footing.
+ * 1. Raw X travel is normalized by width and weighted by four; raw Y travel
+ *    is normalized by height and weighted by three. This keeps diagonal
+ *    weights consistent with the pad's physical 4:3 aspect ratio.
  * 2. Any axis below `deadzone_percent` has weight 0.
  * 3. When only one axis exceeds the deadzone, that axis gets weight 100.
  * 4. When both axes exceed the deadzone (a diagonal swipe), the swipe splits
@@ -211,9 +227,11 @@ void touchpad_swipe_axis_weights(int dx, int dy, unsigned width,
   ay = (unsigned long)(dy < 0 ? -dy : dy);
 
   /* 10000 = 100.00% of full pad width/height, scaled by sensitivity_percent. */
-  x_norm = (ax * 100u * sensitivity_percent) / width;
-  y_norm = (ay * 100u * sensitivity_percent) / height;
-  dz_norm = (unsigned long)deadzone_percent * 100u;
+  /* Compare movement in physical touchpad-angle space: X spans four units
+   * and Y spans three, so one equal-length diagonal keeps equal weights. */
+  x_norm = (ax * 4u * 100u * sensitivity_percent) / width;
+  y_norm = (ay * 3u * 100u * sensitivity_percent) / height;
+  dz_norm = (unsigned long)deadzone_percent * 3u * 100u;
 
   if (x_norm >= dz_norm)
   {
@@ -257,6 +275,13 @@ unsigned touchpad_swipe_direction_mask(int dx, int dy, unsigned width,
   touchpad_swipe_axis_weights(dx, dy, width, height, deadzone_percent,
                               sensitivity_percent, &dirs, NULL, NULL);
   return dirs;
+}
+
+/* Sensitivity selectors use the same 50%-to-300% scale for swipe, glide,
+ * and stick; index 2 keeps the neutral 100% response. */
+unsigned touchpad_sensitivity_percent(unsigned choice)
+{
+  return 50u + (choice % TOUCHPAD_SENSITIVITY_CHOICES) * 25u;
 }
 
 const char *key_name(unsigned key)

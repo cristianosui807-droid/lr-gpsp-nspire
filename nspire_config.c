@@ -8,9 +8,11 @@
  * multi-action masks (packed two per word in 73-74) and the 8 custom
  * calculator/swipe multi-control combo slots (words 77-84: low 16 bits =
  * binding_pack(trigger), high 16 bits = action_mask). Words 85-91 store the
- * optional "GLD1" relative-glide settings and four native GBA button masks.
- * GLD2 adds aspect weighting at word 92. Current GLD3 adds smoothing and
- * input-separation options at words 93-96. */
+ * optional relative-glide settings and four native GBA button masks. GLD2
+ * adds aspect weighting at word 92. GLD3 reuses reserved word 89 for the
+ * click-D-pad toggle and adds smoothing/input-separation options at words
+ * 93-96. GLD4 adds stick enable and click-D-pad maps at words 97-99.
+ * GLD5 adds glide and stick sensitivity at words 100-101. */
 
 #include "common.h"
 #include "gui.h"
@@ -28,7 +30,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CONFIG_WORDS 97
+#define CONFIG_WORDS 102
+#define GLIDE_V4_WORDS 100
+#define GLIDE_V3_WORDS 97
 #define GLIDE_V2_WORDS 93
 #define GLIDE_V1_WORDS 92
 #define PREVIOUS_CONFIG_WORDS 85
@@ -37,12 +41,14 @@
 #define QOL_MAGIC  0x334C4F51u   /* "QOL3" */
 #define QOL2_MAGIC 0x324C4F51u   /* "QOL2", before word 66 and the slot keys */
 #define QOL1_MAGIC 0x314C4F51u   /* "QOL1", the first QoL build's */
-#define GAME_FILE_VERSION 10
+#define GAME_FILE_VERSION 12
 #define SWIPE_CONFIG_MAGIC 0x31505753u /* "SWP1" */
 #define COMBO_CONFIG_MAGIC 0x31424D43u /* "CMB1" */
 #define GLIDE_V1_MAGIC 0x31444C47u /* "GLD1" */
 #define GLIDE_V2_MAGIC 0x32444C47u /* "GLD2" */
 #define GLIDE_CONFIG_MAGIC 0x33444C47u /* "GLD3" */
+#define GLIDE_V4_MAGIC 0x34444C47u /* "GLD4" */
+#define GLIDE_V5_MAGIC 0x35444C47u /* "GLD5" */
 /* Actions before brightness up/down, in words 38-57. */
 #define FIRST_ACTIONS 20
 /* Top byte of word 26: gpSP's newer frameskip encoding (auto/manual/off). */
@@ -91,9 +97,13 @@ static const struct
   { "swipe_deadzone", &nspire_touchpad_deadzone, SWIPE_DEADZONE_CHOICES },
   { "swipe_sensitivity", &nspire_touchpad_sensitivity, SWIPE_SENSITIVITY_CHOICES },
   { "swipe_diag_weight", &nspire_touchpad_diagonal_weight, 2 },
+  { "touchpad_click_dpad", &nspire_touchpad_click_dpad, 2 },
+  { "touchpad_stick_enabled", &nspire_touchpad_stick_enabled, 2 },
   { "touchpad_glide_enabled", &nspire_touchpad_glide_enabled, 2 },
   { "touchpad_glide_aspect_mode", &nspire_touchpad_glide_aspect_mode, 2 },
   { "touchpad_glide_deadzone", &nspire_touchpad_glide_deadzone, GLIDE_DEADZONE_MAX + 1 },
+  { "touchpad_glide_sensitivity", &nspire_touchpad_glide_sensitivity, TOUCHPAD_SENSITIVITY_CHOICES },
+  { "touchpad_stick_sensitivity", &nspire_touchpad_stick_sensitivity, TOUCHPAD_SENSITIVITY_CHOICES },
   { "touchpad_glide_invert_x", &nspire_touchpad_glide_invert_x, 2 },
   { "touchpad_glide_invert_y", &nspire_touchpad_glide_invert_y, 2 },
   { "touchpad_glide_smoothing", &nspire_touchpad_glide_smoothing, 2 },
@@ -122,6 +132,11 @@ static const char *const glide_mask_ids[NUM_GLIDE_DIRS] =
   "up", "down", "left", "right"
 };
 
+static const char *const click_dpad_mask_ids[NUM_GLIDE_DIRS] =
+{
+  "up", "down", "left", "right"
+};
+
 /* The first QoL build's CPU speeds (normal, 432, 456, 480 MHz) in today's
  * list (nspire_clock.h). */
 static u32 cpu_speed_from_qol1(u32 old)
@@ -135,6 +150,7 @@ static u32 global_values[NUM_SETTINGS];
 static key_binding global_keys[NUM_ACTIONS][KEY_SLOTS];
 static unsigned short global_swipe_masks[NUM_SWIPE_DIRS];
 static unsigned short global_glide_masks[NUM_GLIDE_DIRS];
+static unsigned short global_click_dpad_masks[NUM_GLIDE_DIRS];
 static combo_binding global_combos[NUM_COMBO_SLOTS];
 static int game_open, own_settings, own_keys;
 /* The open game's file, kept from when it opened: by the time it closes,
@@ -232,6 +248,7 @@ s32 nspire_config_load(void)
   int swipe_config_present;
   int combo_config_present;
   int glide_config_present, glide_v2_present, glide_v1_present;
+  int glide_v4_present, glide_v5_present;
 
   memset(o, 0, sizeof(o));
   size = read_settings(o);
@@ -239,18 +256,24 @@ s32 nspire_config_load(void)
    * 124 = +emulator options, 128 = +ROM buffer, 132 = +LCD cache, 136 = +FPS,
    * 140 = +blending, 144 = +dynarec SMC, 148 = +renderer, 152 = older
    * renderer, 288 = SWP1, 340 = CMB1, 368 = GLD1, 372 = GLD2,
-   * 388 = GLD3). */
+   * 388 = GLD3, 400 = GLD4, 408 = GLD5). */
   if (!(size == 92 || (size >= 96 && size <= 152 && size % 4 == 0) ||
         size == LEGACY_SWIPE_WORDS * 4 ||
         size == PREVIOUS_CONFIG_WORDS * 4 || size == GLIDE_V1_WORDS * 4 ||
-        size == GLIDE_V2_WORDS * 4 || size == CONFIG_WORDS * 4))
+        size == GLIDE_V2_WORDS * 4 || size == GLIDE_V3_WORDS * 4 ||
+        size == GLIDE_V4_WORDS * 4 ||
+        size == CONFIG_WORDS * 4))
     return -1;
   words = (u32)size / 4;
 
   /* Older files never contain glide options: keep the feature safely off. */
   nspire_touchpad_glide_enabled = 0;
+  nspire_touchpad_click_dpad = 0;
+  nspire_touchpad_stick_enabled = 0;
   nspire_touchpad_glide_aspect_mode = GLIDE_ASPECT_4_3;
   nspire_touchpad_glide_deadzone = 8;
+  nspire_touchpad_glide_sensitivity = 2;
+  nspire_touchpad_stick_sensitivity = 2;
   nspire_touchpad_glide_invert_x = 0;
   nspire_touchpad_glide_invert_y = 0;
   nspire_touchpad_glide_smoothing = 0;
@@ -258,6 +281,10 @@ s32 nspire_config_load(void)
   nspire_input_separation_mode = INPUT_SEPARATION_OFF;
   nspire_input_slice_frames = 2;
   memset(nspire_touchpad_glide_masks, 0, sizeof(nspire_touchpad_glide_masks));
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_UP] = touchpad_glide_button_bits[ACTION_UP];
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_DOWN] = touchpad_glide_button_bits[ACTION_DOWN];
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_LEFT] = touchpad_glide_button_bits[ACTION_LEFT];
+  nspire_touchpad_click_dpad_masks[GLIDE_DIR_RIGHT] = touchpad_glide_button_bits[ACTION_RIGHT];
 
   swipe_config_present = words >= 71 && o[67] == SWIPE_CONFIG_MAGIC;
   if (swipe_config_present)
@@ -380,7 +407,11 @@ s32 nspire_config_load(void)
     combos_set_defaults(swipe_action_masks, combo_bindings);
   }
 
-  glide_config_present = words >= CONFIG_WORDS && o[85] == GLIDE_CONFIG_MAGIC;
+  glide_v5_present = words >= CONFIG_WORDS && o[85] == GLIDE_V5_MAGIC;
+  glide_v4_present = (words >= GLIDE_V4_WORDS && o[85] == GLIDE_V4_MAGIC) ||
+                     glide_v5_present;
+  glide_config_present = (words >= GLIDE_V3_WORDS && o[85] == GLIDE_CONFIG_MAGIC) ||
+                         glide_v4_present;
   glide_v2_present = words >= GLIDE_V2_WORDS && o[85] == GLIDE_V2_MAGIC;
   glide_v1_present = words >= GLIDE_V1_WORDS && o[85] == GLIDE_V1_MAGIC;
   if (glide_config_present || glide_v2_present || glide_v1_present)
@@ -405,6 +436,16 @@ s32 nspire_config_load(void)
     }
     if (glide_config_present)
     {
+      /* Word 89 stores the click-D-pad toggle, introduced with GLD3. */
+      nspire_touchpad_click_dpad = o[89] % 2u;
+      nspire_touchpad_stick_enabled = glide_v4_present ? o[99] % 2u : 0;
+      if (glide_v5_present)
+      {
+        nspire_touchpad_glide_sensitivity =
+          o[100] % TOUCHPAD_SENSITIVITY_CHOICES;
+        nspire_touchpad_stick_sensitivity =
+          o[101] % TOUCHPAD_SENSITIVITY_CHOICES;
+      }
       nspire_touchpad_glide_smoothing = o[93] % 2u;
       nspire_touchpad_glide_smooth_strength = o[94] % 3u;
       nspire_input_separation_mode = o[95] % 3u;
@@ -416,6 +457,13 @@ s32 nspire_config_load(void)
     nspire_touchpad_glide_masks[GLIDE_DIR_DOWN] = (unsigned short)((o[90] >> 16) & 0x3FFu);
     nspire_touchpad_glide_masks[GLIDE_DIR_LEFT] = (unsigned short)(o[91] & 0x3FFu);
     nspire_touchpad_glide_masks[GLIDE_DIR_RIGHT] = (unsigned short)((o[91] >> 16) & 0x3FFu);
+    if (glide_v4_present)
+    {
+      nspire_touchpad_click_dpad_masks[GLIDE_DIR_UP] = (unsigned short)(o[97] & 0x3FFu);
+      nspire_touchpad_click_dpad_masks[GLIDE_DIR_DOWN] = (unsigned short)((o[97] >> 16) & 0x3FFu);
+      nspire_touchpad_click_dpad_masks[GLIDE_DIR_LEFT] = (unsigned short)(o[98] & 0x3FFu);
+      nspire_touchpad_click_dpad_masks[GLIDE_DIR_RIGHT] = (unsigned short)((o[98] >> 16) & 0x3FFu);
+    }
   }
 
   clamp_rom_buffer_size();
@@ -479,12 +527,13 @@ static int write_global_file(void)
     o[77 + i] = (binding_pack(combo_bindings[i].trigger) & 0xFFFFu) |
                 (((u32)(combo_bindings[i].action_mask & 0x3FFu)) << 16);
 
-  o[85] = GLIDE_CONFIG_MAGIC;
+  o[85] = GLIDE_V5_MAGIC;
   o[86] = nspire_touchpad_glide_enabled % 2u;
   o[87] = nspire_touchpad_glide_deadzone % (GLIDE_DEADZONE_MAX + 1u);
   o[88] = (nspire_touchpad_glide_invert_x % 2u) |
           ((nspire_touchpad_glide_invert_y % 2u) << 1);
-  o[89] = 0; /* reserved; GLD1 used this word for the removed hold timer */
+  /* The click-D-pad toggle reuses the formerly reserved word 89. */
+  o[89] = nspire_touchpad_click_dpad % 2u;
   o[90] = ((u32)(nspire_touchpad_glide_masks[GLIDE_DIR_UP] & 0x3FFu)) |
           (((u32)(nspire_touchpad_glide_masks[GLIDE_DIR_DOWN] & 0x3FFu)) << 16);
   o[91] = ((u32)(nspire_touchpad_glide_masks[GLIDE_DIR_LEFT] & 0x3FFu)) |
@@ -495,6 +544,13 @@ static int write_global_file(void)
   o[95] = nspire_input_separation_mode % 3u;
   o[96] = nspire_input_slice_frames >= 1u && nspire_input_slice_frames <= 6u ?
           nspire_input_slice_frames : 2u;
+  o[97] = ((u32)(nspire_touchpad_click_dpad_masks[GLIDE_DIR_UP] & 0x3FFu)) |
+          (((u32)(nspire_touchpad_click_dpad_masks[GLIDE_DIR_DOWN] & 0x3FFu)) << 16);
+  o[98] = ((u32)(nspire_touchpad_click_dpad_masks[GLIDE_DIR_LEFT] & 0x3FFu)) |
+          (((u32)(nspire_touchpad_click_dpad_masks[GLIDE_DIR_RIGHT] & 0x3FFu)) << 16);
+  o[99] = nspire_touchpad_stick_enabled % 2u;
+  o[100] = nspire_touchpad_glide_sensitivity % TOUCHPAD_SENSITIVITY_CHOICES;
+  o[101] = nspire_touchpad_stick_sensitivity % TOUCHPAD_SENSITIVITY_CHOICES;
 
   /* The copy in the saves folder, then the program file. */
   nspire_save_dir_make();
@@ -556,6 +612,9 @@ static void write_game_file(void)
     for (i = 0; i < NUM_GLIDE_DIRS; i++)
       fprintf(f, "glide_mask_%s=%u\n", glide_mask_ids[i],
               (unsigned)(nspire_touchpad_glide_masks[i] & 0x3FFu));
+    for (i = 0; i < NUM_GLIDE_DIRS; i++)
+      fprintf(f, "click_dpad_mask_%s=%u\n", click_dpad_mask_ids[i],
+              (unsigned)(nspire_touchpad_click_dpad_masks[i] & 0x3FFu));
     for (i = 0; i < NUM_COMBO_SLOTS; i++)
     {
       fprintf(f, "combo_key_%d=%u\n", i + 1,
@@ -575,6 +634,7 @@ void nspire_config_open_game(const char *rom_path)
   key_binding keys[NUM_ACTIONS][KEY_SLOTS];
   unsigned short swipes[NUM_SWIPE_DIRS];
   unsigned short glides[NUM_GLIDE_DIRS];
+  unsigned short click_dpad[NUM_GLIDE_DIRS];
   combo_binding combos[NUM_COMBO_SLOTS];
   int has_settings = 0, has_keys = 0, version = 1, i;
   FILE *f;
@@ -584,11 +644,14 @@ void nspire_config_open_game(const char *rom_path)
   memcpy(global_keys, key_bindings, sizeof(global_keys));
   memcpy(global_swipe_masks, swipe_action_masks, sizeof(global_swipe_masks));
   memcpy(global_glide_masks, nspire_touchpad_glide_masks, sizeof(global_glide_masks));
+  memcpy(global_click_dpad_masks, nspire_touchpad_click_dpad_masks,
+         sizeof(global_click_dpad_masks));
   memcpy(global_combos, combo_bindings, sizeof(global_combos));
   memcpy(values, global_values, sizeof(values));
   memcpy(keys, key_bindings, sizeof(keys));
   memcpy(swipes, swipe_action_masks, sizeof(swipes));
   memcpy(glides, nspire_touchpad_glide_masks, sizeof(glides));
+  memcpy(click_dpad, nspire_touchpad_click_dpad_masks, sizeof(click_dpad));
   memcpy(combos, combo_bindings, sizeof(combos));
   memset(in_file, 0, sizeof(in_file));
   game_open = 1;
@@ -623,6 +686,12 @@ void nspire_config_open_game(const char *rom_path)
         for (i = 0; i < NUM_GLIDE_DIRS; i++)
           if (!strcmp(line + 11, glide_mask_ids[i]))
             glides[i] = (unsigned short)(number & 0x3FFu);
+      }
+      else if (!strncmp(line, "click_dpad_mask_", 16))
+      {
+        for (i = 0; i < NUM_GLIDE_DIRS; i++)
+          if (!strcmp(line + 16, click_dpad_mask_ids[i]))
+            click_dpad[i] = (unsigned short)(number & 0x3FFu);
       }
       else if (!strncmp(line, "combo_key_", 10))
       {
@@ -687,6 +756,7 @@ void nspire_config_open_game(const char *rom_path)
     memcpy(key_bindings, keys, sizeof(keys));
     memcpy(swipe_action_masks, swipes, sizeof(swipes));
     memcpy(nspire_touchpad_glide_masks, glides, sizeof(glides));
+    memcpy(nspire_touchpad_click_dpad_masks, click_dpad, sizeof(click_dpad));
     memcpy(combo_bindings, combos, sizeof(combos));
   }
   /* A raised CPU speed froze this game last time (nspire_clock.c). */
@@ -716,6 +786,8 @@ void nspire_config_close_game(void)
     memcpy(key_bindings, global_keys, sizeof(global_keys));
     memcpy(swipe_action_masks, global_swipe_masks, sizeof(global_swipe_masks));
     memcpy(nspire_touchpad_glide_masks, global_glide_masks, sizeof(global_glide_masks));
+    memcpy(nspire_touchpad_click_dpad_masks, global_click_dpad_masks,
+           sizeof(global_click_dpad_masks));
     memcpy(combo_bindings, global_combos, sizeof(global_combos));
   }
   else
@@ -723,6 +795,8 @@ void nspire_config_close_game(void)
     memcpy(global_keys, key_bindings, sizeof(global_keys));
     memcpy(global_swipe_masks, swipe_action_masks, sizeof(global_swipe_masks));
     memcpy(global_glide_masks, nspire_touchpad_glide_masks, sizeof(global_glide_masks));
+    memcpy(global_click_dpad_masks, nspire_touchpad_click_dpad_masks,
+           sizeof(global_click_dpad_masks));
     memcpy(global_combos, combo_bindings, sizeof(global_combos));
   }
   game_open = own_settings = own_keys = 0;
@@ -764,6 +838,8 @@ void nspire_config_keys_for_changed(void)
     memcpy(global_keys, key_bindings, sizeof(global_keys));
     memcpy(global_swipe_masks, swipe_action_masks, sizeof(global_swipe_masks));
     memcpy(global_glide_masks, nspire_touchpad_glide_masks, sizeof(global_glide_masks));
+    memcpy(global_click_dpad_masks, nspire_touchpad_click_dpad_masks,
+           sizeof(global_click_dpad_masks));
     memcpy(global_combos, combo_bindings, sizeof(global_combos));
     own_keys = 1;
   }
@@ -773,6 +849,8 @@ void nspire_config_keys_for_changed(void)
     memcpy(key_bindings, global_keys, sizeof(global_keys));
     memcpy(swipe_action_masks, global_swipe_masks, sizeof(global_swipe_masks));
     memcpy(nspire_touchpad_glide_masks, global_glide_masks, sizeof(global_glide_masks));
+    memcpy(nspire_touchpad_click_dpad_masks, global_click_dpad_masks,
+           sizeof(global_click_dpad_masks));
     memcpy(combo_bindings, global_combos, sizeof(global_combos));
   }
 }
@@ -784,6 +862,7 @@ s32 nspire_config_save(void)
   key_binding live_keys[NUM_ACTIONS][KEY_SLOTS];
   unsigned short live_swipes[NUM_SWIPE_DIRS];
   unsigned short live_glides[NUM_GLIDE_DIRS];
+  unsigned short live_click_dpad[NUM_GLIDE_DIRS];
   combo_binding live_combos[NUM_COMBO_SLOTS];
   s32 result;
 
@@ -795,6 +874,8 @@ s32 nspire_config_save(void)
     memcpy(global_keys, key_bindings, sizeof(global_keys));
     memcpy(global_swipe_masks, swipe_action_masks, sizeof(global_swipe_masks));
     memcpy(global_glide_masks, nspire_touchpad_glide_masks, sizeof(global_glide_masks));
+    memcpy(global_click_dpad_masks, nspire_touchpad_click_dpad_masks,
+           sizeof(global_click_dpad_masks));
     memcpy(global_combos, combo_bindings, sizeof(global_combos));
   }
 
@@ -802,17 +883,23 @@ s32 nspire_config_save(void)
   memcpy(live_keys, key_bindings, sizeof(live_keys));
   memcpy(live_swipes, swipe_action_masks, sizeof(live_swipes));
   memcpy(live_glides, nspire_touchpad_glide_masks, sizeof(live_glides));
+  memcpy(live_click_dpad, nspire_touchpad_click_dpad_masks,
+         sizeof(live_click_dpad));
   memcpy(live_combos, combo_bindings, sizeof(live_combos));
   apply(global_values);
   memcpy(key_bindings, global_keys, sizeof(global_keys));
   memcpy(swipe_action_masks, global_swipe_masks, sizeof(global_swipe_masks));
   memcpy(nspire_touchpad_glide_masks, global_glide_masks, sizeof(global_glide_masks));
+  memcpy(nspire_touchpad_click_dpad_masks, global_click_dpad_masks,
+         sizeof(global_click_dpad_masks));
   memcpy(combo_bindings, global_combos, sizeof(global_combos));
   result = write_global_file();
   apply(live);
   memcpy(key_bindings, live_keys, sizeof(live_keys));
   memcpy(swipe_action_masks, live_swipes, sizeof(live_swipes));
   memcpy(nspire_touchpad_glide_masks, live_glides, sizeof(live_glides));
+  memcpy(nspire_touchpad_click_dpad_masks, live_click_dpad,
+         sizeof(live_click_dpad));
   memcpy(combo_bindings, live_combos, sizeof(live_combos));
 
   write_game_file();
